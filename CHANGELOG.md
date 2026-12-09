@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.2 (2026-12-09)
+
+### Fixed
+- `load(model, id=..., include=[...])` now sends the includes, so the related records of a single record are
+  sideloaded as they are for a list. Before, `include` was dropped whenever `id` was set, and the convenience
+  loaders returned one record without their default includes: `load_session(id=...)` came back without its
+  data acquisitions, behaviors, manipulations and epochs.
+
 ## 2.1.1 (2026-11-08)
 
 ### Removed

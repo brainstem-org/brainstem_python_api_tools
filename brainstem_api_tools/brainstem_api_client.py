@@ -360,7 +360,9 @@ class BrainstemClient:
         ----------
         model    : Model name string or ``ModelType`` member, e.g. ``'session'``.
         portal   : ``'private'`` (default) or ``'public'``, or ``PortalType`` member.
-        id       : UUID of a specific record. Returns a single object when set.
+        id       : UUID of a specific record. Returns a single object when set;
+                   *filters*, *sort*, *limit* and *offset* then do not apply,
+                   *include* does.
         filters  : Dict of field filters, e.g. ``{'name.icontains': 'rat'}``.
                    Supports ``.icontains``, ``.startswith``, ``.endswith``,
                    ``.gt``, ``.gte``, ``.lt``, ``.lte``.
@@ -392,8 +394,9 @@ class BrainstemClient:
                 params[f"filter{{{key}}}"] = val
             for field in (sort or []):
                 params.setdefault("sort[]", []).append(field)
-            for rel in (include or []):
-                params.setdefault("include[]", []).append(f"{rel}.*")
+        # Sideloading applies to one record as well as to a list; filters and sorting only to a list.
+        for rel in (include or []):
+            params.setdefault("include[]", []).append(f"{rel}.*")
 
         if load_all and id is not None:
             raise ValueError("load_all=True cannot be used together with id.")
