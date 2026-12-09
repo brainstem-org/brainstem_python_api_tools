@@ -1,6 +1,11 @@
 # Changelog
 
-## 2.1.2 (2026-12-09)
+## 2.2.0 (2026-12-09)
+
+### Changed
+- Python 3.10 or newer is required (was 3.8). Python 3.8 and 3.9 are past their end of life and are no longer
+  available on the test runners; 2.1.1 remains the last release that installs on them. The tests run on 3.10,
+  3.12 and 3.14.
 
 ### Fixed
 - `load(model, id=..., include=[...])` now sends the includes, so the related records of a single record are
