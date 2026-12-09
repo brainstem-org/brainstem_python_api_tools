@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.2.0 (2026-12-09)
+
+### Changed
+- Python 3.10 or newer is required (was 3.8). Python 3.8 and 3.9 are past their end of life and are no longer
+  available on the test runners; 2.1.1 remains the last release that installs on them. The tests run on 3.10,
+  3.12 and 3.14.
+
+### Fixed
+- `load(model, id=..., include=[...])` now sends the includes, so the related records of a single record are
+  sideloaded as they are for a list. Before, `include` was dropped whenever `id` was set, and the convenience
+  loaders returned one record without their default includes: `load_session(id=...)` came back without its
+  data acquisitions, behaviors, manipulations and epochs.
+
 ## 2.1.1 (2026-11-08)
 
 ### Removed

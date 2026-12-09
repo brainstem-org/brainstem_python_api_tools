@@ -97,6 +97,10 @@ all_sessions = client.load('session', load_all=True)
 # load_session sideloads dataacquisition, behaviors, manipulations, epochs
 sessions = client.load_session(name='Rat', load_all=True)
 
+# One record with its related records: include works with id as well
+loaded = client.load_session(id='<session-uuid>').json()
+session, recordings, epochs = loaded['session'], loaded.get('data_acquisitions', []), loaded.get('epochs', [])
+
 # load_subject sideloads procedures and subjectlogs
 subjects = client.load_subject(sex='M', projects='<project-uuid>', load_all=True)
 

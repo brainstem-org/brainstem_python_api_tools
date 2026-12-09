@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "brainstem_python_api_tools"
-version = "2.1.1"
+version = "2.2.0"
 description = "A Python toolset for interacting with the BrainSTEM API."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [
     { name = "BrainSTEM Team", email = "petersen.peter@gmail.com" }
 ]
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 dependencies = [
     "requests>=2.28",
 ]

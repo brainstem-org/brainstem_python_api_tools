@@ -188,6 +188,18 @@ class TestLoad:
         params = self.client._session.get.call_args[1]["params"]
         assert params["include[]"] == ["behaviors.*"]
 
+    def test_load_include_is_sent_with_id(self):
+        self._mock_get()
+        self.client.load("session", id="00000000-0000-0000-0000-000000000001", include=["epochs"])
+        params = self.client._session.get.call_args[1]["params"]
+        assert params == {"include[]": ["epochs.*"]}
+
+    def test_load_filters_and_sort_are_not_sent_with_id(self):
+        self._mock_get()
+        self.client.load("session", id="00000000-0000-0000-0000-000000000001",
+                         filters={"name": "x"}, sort=["name"])
+        assert self.client._session.get.call_args[1]["params"] == {}
+
     def test_load_pagination_params(self):
         self._mock_get()
         self.client.load("session", limit=20, offset=40)
@@ -780,6 +792,14 @@ class TestConvenienceLoaders:
         self.client.load_session()
         params = self._get_params()
         assert set(params["include[]"]) == {
+            "dataacquisition.*", "behaviors.*", "manipulations.*", "epochs.*"
+        }
+
+    def test_load_session_by_id_keeps_default_include(self):
+        self.client.load_session(id="bbbbbbbb-0000-0000-0000-000000000000")
+        url = self.client._session.get.call_args[0][0]
+        assert url.endswith("/session/bbbbbbbb-0000-0000-0000-000000000000/")
+        assert set(self._get_params()["include[]"]) == {
             "dataacquisition.*", "behaviors.*", "manipulations.*", "epochs.*"
         }
 
