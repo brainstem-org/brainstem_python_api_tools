@@ -15,6 +15,10 @@ Usage examples
   brainstem save session --data '{"name":"New","projects":["<uuid>"]}'
   brainstem save session --id <uuid> --data '{"description":"updated"}'
   brainstem delete session --id <uuid>
+  brainstem import models
+  brainstem import fields sessions
+  brainstem import validate sessions sessions.csv
+  brainstem import run sessions sessions.csv --yes
 """
 
 import argparse
@@ -24,6 +28,8 @@ import sys
 
 import requests
 
+from . import batch_import
+from .batch_import import BatchImportError
 from .brainstem_api_client import (
     AuthenticationError, BrainstemClient, _MODEL_TO_APP, _TOKEN_FILE,
 )
@@ -146,7 +152,104 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Page path, e.g. rules.md, resources/session.md, guides/query-planning.md (default: index.md).",
     )
 
+    # ---- import ----------------------------------------------------
+    p_import = sub.add_parser(
+        "import", parents=[common],
+        help="Create many records from a CSV or JSON Lines file (batch import).",
+        description="Batch import. The server's reference page batch-import.md (brainstem reference "
+                    "batch-import.md) describes the models, columns and row outcomes.",
+    )
+    actions = p_import.add_subparsers(dest="import_command", required=True)
+    actions.add_parser("models", parents=[common], help="List the import models and their required columns.")
+    p_fields = actions.add_parser("fields", parents=[common], help="Print the columns of one import model.")
+    p_fields.add_argument("model", help="Import model, e.g. sessions.")
+    p_lookup = actions.add_parser(
+        "lookup", parents=[common], help="List the names a lookup column accepts.")
+    p_lookup.add_argument("field", help="Column name, e.g. subject__strain.")
+    p_lookup.add_argument("--q", default="", help="Text the name should contain.")
+    p_lookup.add_argument(
+        "--context", nargs="+", metavar="KEY=VALUE", default=[],
+        help="Values of the columns this one depends on, e.g. species='Mus musculus'.")
+    p_validate = actions.add_parser(
+        "validate", parents=[common], help="Check a file against the import rules; writes nothing.")
+    p_run = actions.add_parser(
+        "run", parents=[common],
+        help="Validate a file, then create its records in small requests. Run it again to continue "
+             "an interrupted import.")
+    for sub_parser in (p_validate, p_run):
+        sub_parser.add_argument("model", help="Import model, e.g. sessions.")
+        sub_parser.add_argument(
+            "file", help="CSV (header = column names, optional row_id column) or JSON Lines file.")
+    p_validate.add_argument("--detail", action="store_true",
+                            help="Include normalized values and resolved record ids per row.")
+    p_run.add_argument("--state", help="State file recording every row's outcome "
+                                       "(default: <file>.<model>.import-state.jsonl).")
+    p_run.add_argument("--chunk-size", type=int, default=batch_import.DEFAULT_CHUNK_SIZE,
+                       help=f"Rows per request (default {batch_import.DEFAULT_CHUNK_SIZE}).")
+    p_run.add_argument("--yes", action="store_true",
+                       help="Write without asking for confirmation.")
+
     return parser
+
+
+def _progress(message):
+    print(message, file=sys.stderr)
+
+
+def _print_json(value):
+    print(json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def _import_command(client, args, parser):
+    """Run ``brainstem import ...``; returns the process exit code."""
+    action = args.import_command
+    if action == "models":
+        _print_json(client.import_definitions())
+        return 0
+    if action == "fields":
+        _print_json(client.import_definitions(args.model))
+        return 0
+    if action == "lookup":
+        context = {}
+        for expr in args.context:
+            if "=" not in expr:
+                parser.error(f"Invalid context '{expr}': expected KEY=VALUE")
+            key, value = expr.split("=", 1)
+            context[key] = value
+        _print_json(client.import_lookup(args.field, args.q, **context))
+        return 0
+
+    rows = batch_import.read_rows(args.file)
+    if not rows:
+        print(f"Error: {args.file} holds no rows.", file=sys.stderr)
+        return 1
+    if action == "validate":
+        result = client.import_validate(args.model, rows, detail=args.detail, progress=_progress)
+        _print_json(result)
+        return 0 if result["valid"] else 2
+
+    # run: only rows the state file does not already hold as settled are validated and sent
+    state_path = args.state or f"{args.file}.{args.model}.import-state.jsonl"
+    todo = batch_import.pending_rows(rows, state_path, client._base_url, args.model)
+    if todo:
+        result = client.import_validate(args.model, todo, progress=_progress)
+        if not result["valid"]:
+            _print_json({"valid": False, "summary": result["summary"], "blocked": result["blocked"]})
+            print(f"Error: {len(result['blocked'])} rows are blocked; nothing was written.", file=sys.stderr)
+            return 2
+        summary = ", ".join(f"{count} {name}" for name, count in result["summary"].items() if count)
+        print(f"{len(todo)} rows to import into '{args.model}' on {client._base_url} ({summary}).",
+              file=sys.stderr)
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print("Error: pass --yes to write without a prompt.", file=sys.stderr)
+                return 1
+            if input("Write these records? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("Nothing was written.", file=sys.stderr)
+                return 1
+    report = client.import_rows(args.model, rows, state_path, chunk_size=args.chunk_size, progress=_progress)
+    _print_json(report)
+    return 0 if report["complete"] else 1
 
 
 def main():
@@ -184,6 +287,18 @@ def main():
         else:
             print(f"Logged in. Token cached at {_TOKEN_FILE}")
         return
+
+    if args.command == "import":
+        try:
+            code = _import_command(client, args, parser)
+        except (ValueError, OSError, AuthenticationError, BatchImportError, requests.RequestException) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            validation = getattr(exc, "validation", None)
+            if validation:
+                blocked = [row for row in validation.get("rows", []) if row.get("action") == "blocked"]
+                _print_json({"valid": False, "blocked": blocked})
+            code = 1
+        sys.exit(code)
 
     if args.command == "load":
         filters = {}

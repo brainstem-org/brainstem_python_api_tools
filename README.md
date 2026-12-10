@@ -239,6 +239,63 @@ Both exports have this structure:
 
 Problems raise `ExportError` with a readable message, for example when the project or session doesn't exist or you can't read it, a background job fails, or the server doesn't support exports yet.
 
+## Batch import
+
+`import_validate` and `import_rows` create many records from the rows of a table through the server's import
+endpoints, with the same validation and write rules as the import tool in the web app. They need a server that
+offers batch import (its reference page `batch-import.md` lists the import models, their columns and what each row
+outcome means) and a personal token that may write.
+
+```python
+client.import_definitions()                # import models, limits and row statuses
+client.import_definitions("sessions")      # the columns of one model
+client.import_lookup("subject__strain", "C57", species="Mus musculus")
+
+rows = [
+    {"project__name": "Place cells", "session__name": "M03_2026-03-02", "session__subjects": "M03"},
+    {"project__name": "Place cells", "session__name": "M03_2026-03-03", "session__subjects": "M03"},
+]
+
+# 1. Check every row. Nothing is written.
+check = client.import_validate("sessions", rows)
+for row in check["blocked"]:
+    print(row["row_id"], [m["message"] for m in row["messages"]])
+
+# 2. Write, a few rows per request. Every row's outcome goes to the state file as it happens.
+if check["valid"]:
+    report = client.import_rows("sessions", rows, state_file="sessions.import-state.jsonl", progress=print)
+    print(report["summary"], report["needs_attention"])
+```
+
+Any number of rows is accepted: the client splits them into requests, waits when the server's rate limit asks it to,
+and repeats a request that got no answer. Repeating is safe, because the server answers a row it has already written
+with its first outcome instead of writing it again.
+
+**Continuing an import.** Call `import_rows` again with the same rows and the same state file: rows that are settled
+are skipped and the rest are sent. Keep the state file next to the source; it is the record of what the import
+created (`row_id`, `status` and the ids of the records). Rows are named `row-1`, `row-2`, ... by position unless you
+pass `{"row_id": ..., "values": {...}}`, so keep the order of the source unchanged between runs, or give your own ids.
+
+**Rows that need attention** are listed in the report: `failed` (not written; correct the row and run again),
+`partial` (some of the row's records were written before it failed) and `unknown` (the server started the row and
+never recorded how it ended; look for its records before importing it again). A request with a blocked row is
+refused as a whole and raises `BatchImportError`, whose `validation` says which rows and why.
+
+Import one model at a time, records that others refer to first (projects, then subjects, then sessions, then what
+belongs to a session), and validate each model after the ones before it have been written.
+
+From a shell, with a CSV file (header = column names, optional `row_id` column) or a JSON Lines file:
+
+```bash
+brainstem import models                          # import models and their required columns
+brainstem import fields sessions                 # columns of one model
+brainstem import validate sessions sessions.csv  # check only; exit code 2 when rows are blocked
+brainstem import run sessions sessions.csv       # validate, ask, then write; run again to continue
+```
+
+`brainstem import run` keeps its state in `<file>.<model>.import-state.jsonl` (`--state` to choose), asks before
+writing unless `--yes` is given, and prints the report as JSON.
+
 ## Agent reference
 
 The server describes its own API and data model (resources, fields, relationships, JSON schemas, guides) at

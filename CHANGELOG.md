@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.0 (unreleased)
+
+Server requirement for the new methods: BrainSTEM with the batch import API (`/api/private/import/`, agent
+reference format 1.5). Everything else works with the servers 2.2.0 supports.
+
+### Added
+- Batch import: `import_definitions()`, `import_lookup()`, `import_validate()` and `import_rows()` create many
+  records from rows through the server's import endpoints. `import_rows` sends a few rows per request, waits out
+  rate limits, repeats requests that got no answer, and records every row's outcome in a state file, so an
+  interrupted import continues where it stopped and no row is written twice. Problems raise `BatchImportError`.
+- `brainstem import models | fields | lookup | validate | run`: the same from a shell, reading CSV or JSON Lines.
+
 ## 2.2.0 (2026-12-09)
 
 ### Changed
