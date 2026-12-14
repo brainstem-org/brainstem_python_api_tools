@@ -230,24 +230,32 @@ def _import_command(client, args, parser):
 
     # run: only rows the state file does not already hold as settled are validated and sent
     state_path = args.state or f"{args.file}.{args.model}.import-state.jsonl"
-    todo = batch_import.pending_rows(rows, state_path, client._base_url, args.model)
-    if todo:
-        result = client.import_validate(args.model, todo, progress=_progress)
-        if not result["valid"]:
-            _print_json({"valid": False, "summary": result["summary"], "blocked": result["blocked"]})
-            print(f"Error: {len(result['blocked'])} rows are blocked; nothing was written.", file=sys.stderr)
-            return 2
-        summary = ", ".join(f"{count} {name}" for name, count in result["summary"].items() if count)
-        print(f"{len(todo)} rows to import into '{args.model}' on {client._base_url} ({summary}).",
-              file=sys.stderr)
-        if not args.yes:
-            if not sys.stdin.isatty():
-                print("Error: pass --yes to write without a prompt.", file=sys.stderr)
-                return 1
-            if input("Write these records? [y/N] ").strip().lower() not in ("y", "yes"):
-                print("Nothing was written.", file=sys.stderr)
-                return 1
-    report = client.import_rows(args.model, rows, state_path, chunk_size=args.chunk_size, progress=_progress)
+    previous, todo = batch_import.preview(rows, state_path, client._base_url, args.model)
+    if previous and client.import_definitions().get("account_id") != previous.account:
+        raise BatchImportError("This state file belongs to another account. Check the original import.")
+    if not todo:
+        report = batch_import.report(previous, rows)
+        _print_json(report)
+        return 0 if report["complete"] else 1
+    result = client.import_validate(args.model, todo, progress=_progress)
+    if not result["valid"]:
+        _print_json({"valid": False, "summary": result["summary"], "blocked": result["blocked"]})
+        print(f"Error: {len(result['blocked'])} rows are blocked; nothing was written.", file=sys.stderr)
+        return 2
+    summary = ", ".join(f"{count} {name}" for name, count in result["summary"].items() if count)
+    print(f"{len(todo)} rows to import into '{args.model}' on {client._base_url} ({summary}).",
+          file=sys.stderr)
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("Error: pass --yes to write without a prompt.", file=sys.stderr)
+            return 1
+        if input("Write these records? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Nothing was written.", file=sys.stderr)
+            return 1
+    if previous and not os.path.exists(state_path):
+        raise BatchImportError("The state file disappeared during validation. Restore it before continuing.")
+    report = client.import_rows(args.model, rows, state_path, chunk_size=args.chunk_size, progress=_progress,
+                                import_id=previous.import_id if previous else None)
     _print_json(report)
     return 0 if report["complete"] else 1
 

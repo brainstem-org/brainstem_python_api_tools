@@ -2,15 +2,16 @@
 
 ## 2.3.0 (unreleased)
 
-Server requirement for the new methods: BrainSTEM with the batch import API (`/api/private/import/`, agent
-reference format 1.5). Everything else works with the servers 2.2.0 supports.
+Batch imports require a server with account-aware resumption (agent reference format 1.6).
+Other methods still support the same servers as 2.2.0.
 
 ### Added
-- Batch import: `import_definitions()`, `import_lookup()`, `import_validate()` and `import_rows()` create many
-  records from rows through the server's import endpoints. `import_rows` sends a few rows per request, waits out
-  rate limits, repeats requests that got no answer, and records every row's outcome in a state file, so an
-  interrupted import continues where it stopped and no row is written twice. Problems raise `BatchImportError`.
-- `brainstem import models | fields | lookup | validate | run`: the same from a shell, reading CSV or JSON Lines.
+- `import_definitions()`, `import_lookup()`, `import_validate()` and `import_rows()` support table imports.
+  The runner respects row and byte limits, bounds retries and records each outcome in a locked state file.
+  It checks the account, model, input and replay window before continuing. Reconcile any older state files
+  with BrainSTEM before resuming.
+- `brainstem import models | fields | lookup | validate | run` provides the same workflow for CSV or JSON Lines.
+- The client now depends on `filelock` to prevent simultaneous writers using the same state file.
 
 ## 2.2.0 (2026-12-09)
 

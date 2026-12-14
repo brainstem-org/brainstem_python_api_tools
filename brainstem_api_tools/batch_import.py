@@ -9,14 +9,19 @@ Use it through ``BrainstemClient.import_validate`` / ``import_rows`` or the ``br
 """
 
 import csv
+import hashlib
 import json
+import math
 import os
+import re
 import time
 import uuid
-from datetime import datetime, timezone
+from collections import deque
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
+from filelock import FileLock, Timeout
 
 
 class BatchImportError(Exception):
@@ -39,14 +44,12 @@ DEFAULT_CHUNK_SIZE = 20
 #: Attempts for a request that got no answer (connection lost, timeout, 5xx). Repeating a run
 #: request is safe: the server answers rows it has already written with their first outcome.
 MAX_ATTEMPTS = 5
-#: Longest single wait the runner accepts from a 429 before giving up, in seconds.
+#: Total wait per request the runner accepts from a 429 before giving up, in seconds.
 MAX_RATE_LIMIT_WAIT = 900
 
-#: Row statuses that are final for an import: the row is never sent again.
-DONE = ("created", "unchanged", "skipped_existing", "partial")
-#: Statuses under which a row is not sent again. 'unknown' is the server's answer for good under an
-#: import_id: sending the row again changes nothing, so it is left for a person.
-SETTLED = DONE + ("unknown",)
+#: Never resend these rows. Partial and unknown outcomes need reconciliation.
+SETTLED = ("created", "unchanged", "skipped_existing", "partial", "unknown")
+STATUSES = SETTLED + ("failed", "not_processed")
 #: Statuses that need a person before the import is complete.
 NEEDS_ATTENTION = ("failed", "partial", "unknown")
 
@@ -92,7 +95,12 @@ def read_rows(path):
     if suffix == ".csv":
         with path.open(newline="", encoding="utf-8-sig") as handle:
             reader = csv.DictReader(handle)
+            headers = [name.strip() for name in reader.fieldnames or []]
+            if not headers or not all(headers) or len(headers) != len(set(headers)):
+                raise ValueError(f"{path}: empty or duplicate CSV column name.")
             for record in reader:
+                if None in record or None in record.values():
+                    raise ValueError(f"{path}:{reader.line_num}: unexpected number of CSV cells.")
                 values = {
                     key.strip(): value.strip()
                     for key, value in record.items()
@@ -121,62 +129,125 @@ def read_rows(path):
     return normalize_rows(rows)
 
 
-def _chunks(rows, size):
-    for start in range(0, len(rows), size):
-        yield rows[start:start + size]
+def _chunks(rows, size, body_bytes, **base):
+    """Match requests' JSON encoding, including escaped Unicode and separators."""
+    if size < 1:
+        raise ValueError("chunk_size must be at least 1.")
+    overhead = len(json.dumps({**base, "rows": []}))
+    chunk, used = [], overhead
+    for row in rows:
+        length = len(json.dumps(row, allow_nan=False))
+        if overhead + length > body_bytes:
+            raise BatchImportError(f"Row {row['row_id']} exceeds the server's request byte limit.")
+        if chunk and (len(chunk) >= size or used + 2 + length > body_bytes):
+            yield chunk
+            chunk, used = [], overhead
+        used += length + (2 if chunk else 0)
+        chunk.append(row)
+    if chunk:
+        yield chunk
 
 
-# ---------------------------------------------------------------------------
-# state file
-# ---------------------------------------------------------------------------
+def _fingerprints(rows):
+    return {
+        row["row_id"]: hashlib.sha256(json.dumps(row["values"], sort_keys=True, allow_nan=False).encode()).hexdigest()
+        for row in rows
+    }
+
 
 class ImportState:
-    """The record of one import: its ``import_id`` and the latest outcome of every row.
+    """One append-only journal. Persist the exact input identity before sending any writes."""
 
-    A JSON Lines file. The first line identifies the import (server, model, ``import_id``); every
-    further line is one row outcome, appended and flushed to disk as soon as the server reports it.
-    Reading the file again gives the state of the import, whatever interrupted it.
-    """
-
-    def __init__(self, path, server, import_model, import_id=None):
+    def __init__(self, path, server, import_model, import_id=None, *, account=None, rows=None):
         self.path = Path(path)
         self.import_model = import_model
         self.outcomes = {}
-        if self.path.exists() and self.path.stat().st_size:
-            self._load(server, import_model, import_id)
+        self._header = None
+        if self.path.exists():
+            try:
+                self._load(server, import_model, import_id)
+            except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+                raise BatchImportError(
+                    f"{path} is damaged or is not an import state file. Check it before retrying."
+                ) from exc
         else:
-            self.import_id = import_id or f"imp-{uuid.uuid4().hex}"
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._append({
-                "type": "import", "import_id": self.import_id, "import_model": import_model,
-                "server": server, "started": _now(),
-            })
+            if not account or not rows:
+                raise BatchImportError("New imports require an account and source rows.")
+            self.import_id = f"imp-{uuid.uuid4().hex}" if import_id is None else import_id
+            if not isinstance(self.import_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", self.import_id):
+                raise BatchImportError("Invalid import_id. Use 8 to 64 letters, digits, underscores or hyphens.")
+            self.started = datetime.now(timezone.utc)
+            self.account = account
+            self.hashes = _fingerprints(rows)
+            # Create the journal with the first attempt, after every pending row fits a run request.
+            self._header = {
+                "type": "import", "import_id": self.import_id, "import_model": import_model, "account": account,
+                "server": server, "started": self.started.isoformat(), "hashes": self.hashes,
+            }
+        if account is not None and account != self.account:
+            raise BatchImportError("This state file belongs to another account. Check the original import.")
+        if rows is not None and self._header is None:
+            self.check_source(rows)
 
     def _load(self, server, import_model, import_id):
         with self.path.open(encoding="utf-8") as handle:
-            lines = [json.loads(line) for line in handle if line.strip()]
-        header = lines[0] if lines and lines[0].get("type") == "import" else None
-        if header is None:
-            raise BatchImportError(f"{self.path} is not an import state file.")
-        for key, value in (("server", server), ("import_model", import_model)):
-            if header.get(key) != value:
-                raise BatchImportError(
-                    f"{self.path} belongs to another import ({key} '{header.get(key)}', not '{value}'). "
-                    "Use one state file per source file, import model and server."
-                )
-        if import_id and import_id != header["import_id"]:
-            raise BatchImportError(f"{self.path} belongs to import_id '{header['import_id']}'.")
-        self.import_id = header["import_id"]
-        for line in lines[1:]:
-            if line.get("type") == "row":
-                self.outcomes[line["row_id"]] = line
+            first = handle.readline()
+            if not first.endswith("\n"):
+                raise ValueError("Incomplete header")
+            header = json.loads(first)
+            if header.get("type") != "import" or not header.get("import_id"):
+                raise BatchImportError(f"{self.path} is not an import state file.")
+            if header["server"] != server or header["import_model"] != import_model:
+                raise BatchImportError(f"{self.path} belongs to another import. Check the server and model.")
+            self.import_id = header["import_id"]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", self.import_id):
+                raise ValueError("Invalid import_id")
+            if import_id is not None and import_id != self.import_id:
+                raise BatchImportError(f"{self.path} belongs to import_id '{self.import_id}'.")
+            self.account = header["account"]
+            self.started = datetime.fromisoformat(header["started"])
+            self.hashes = header["hashes"]
+            if not self.started.tzinfo or not isinstance(self.hashes, dict) or not self.hashes:
+                raise ValueError("Invalid state header")
+            for line in handle:
+                if not line.endswith("\n"):
+                    raise ValueError("Interrupted state write")
+                entry = json.loads(line)
+                if entry["type"] == "attempt":
+                    for key, digest in entry["hashes"].items():
+                        if key not in self.hashes or self.status(key) in SETTLED:
+                            raise ValueError("Invalid attempt")
+                        self.hashes[key] = digest
+                        self.outcomes.pop(key, None)
+                elif entry["type"] == "row" and entry["row_id"] in self.hashes and entry["status"] in STATUSES:
+                    if self.status(entry["row_id"]) in SETTLED:
+                        raise ValueError("Repeated final outcome")
+                    self.outcomes[entry["row_id"]] = entry
+                else:
+                    raise ValueError("Unexpected state entry")
+
+    def check_source(self, rows):
+        hashes = _fingerprints(rows)
+        if hashes.keys() != self.hashes.keys():
+            raise BatchImportError("Source row identifiers changed. Restore the original input before continuing.")
+        for key, digest in hashes.items():
+            if digest != self.hashes[key] and self.status(key) not in ("failed", "not_processed"):
+                raise BatchImportError(f"Source row {key} changed. Check the original import before continuing.")
+
+    def attempting(self, rows):
+        self._append({"type": "attempt", "hashes": _fingerprints(rows)})
 
     def _append(self, *entries):
-        with self.path.open("a", encoding="utf-8") as handle:
+        create = self._header is not None
+        flags = os.O_WRONLY | (os.O_CREAT | os.O_EXCL if create else os.O_APPEND)
+        with os.fdopen(os.open(self.path, flags, 0o600), "a", encoding="utf-8") as handle:
+            if create:
+                entries = (self._header, *entries)
             for entry in entries:
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+        self._header = None
 
     def record(self, outcomes):
         entries = [{"type": "row", **outcome, "at": _now()} for outcome in outcomes]
@@ -188,13 +259,13 @@ class ImportState:
         return self.outcomes.get(row_id, {}).get("status")
 
 
-def pending_rows(rows, state_file, server, import_model):
+def preview(rows, state_file, server, import_model):
     """The rows an import still has to send, read from its state file without creating one."""
     path = Path(state_file)
-    if not (path.exists() and path.stat().st_size):
-        return list(rows)
-    state = ImportState(path, server, import_model)
-    return [row for row in rows if state.status(row["row_id"]) not in SETTLED]
+    if not path.exists():
+        return None, list(rows)
+    state = ImportState(path, server, import_model, rows=rows)
+    return state, [row for row in rows if state.status(row["row_id"]) not in SETTLED]
 
 
 def _now():
@@ -234,24 +305,24 @@ def _check(resp, endpoint):
 
 
 def _get(client, endpoint, params):
-    resp = client._session.get(client._address + "private/import/" + endpoint, params=params,
-                               timeout=client.DEFAULT_TIMEOUT)
-    body = _check(resp, endpoint)
-    if resp.status_code == 400:
+    status, body = _request(client, endpoint, params, get=True)
+    if status == 400:
         raise ValueError(_error_message(body, "The request was refused."))
     return body
 
 
-def _post(client, endpoint, payload, sleep=time.sleep, notify=None):
-    """POST to an import endpoint, waiting out rate limits and retrying requests that got no answer.
-
-    Returns ``(status_code, body)`` for 200 and 400; raises for everything else.
-    """
+def _request(client, endpoint, payload, sleep=time.sleep, notify=None, get=False, expires=None):
+    """Budget transport retries and cumulative rate-limit waits separately."""
     url = client._address + "private/import/" + endpoint
-    failures = 0
+    failures = waited = 0
     while True:
+        if expires and datetime.now(timezone.utc) >= expires:
+            raise BatchImportError("Replay window expired. Reconcile this import against BrainSTEM before continuing.")
         try:
-            resp = client._session.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+            if get:
+                resp = client._session.get(url, params=payload, timeout=client.DEFAULT_TIMEOUT)
+            else:
+                resp = client._session.post(url, json=payload, timeout=REQUEST_TIMEOUT)
         except (requests.ConnectionError, requests.Timeout) as exc:
             problem = f"no answer ({exc.__class__.__name__})"
         else:
@@ -270,9 +341,13 @@ def _post(client, endpoint, payload, sleep=time.sleep, notify=None):
             continue
 
         if resp.status_code == 429:
-            wait = float(resp.headers.get("Retry-After") or 5)
-            if wait > MAX_RATE_LIMIT_WAIT:
-                raise BatchImportError(f"Rate limited for {wait:.0f} seconds; continue the import later.")
+            try:
+                wait = float(resp.headers.get("Retry-After") or 5)
+            except ValueError as exc:
+                raise BatchImportError("Invalid Retry-After header.") from exc
+            waited += wait + 1
+            if not math.isfinite(wait) or wait < 0 or waited > MAX_RATE_LIMIT_WAIT:
+                raise BatchImportError("Rate limited. Continue the import later.")
             if notify:
                 notify(f"rate limited; waiting {wait:.0f} s")
             sleep(wait + 1)
@@ -299,12 +374,14 @@ def validate(client, model, rows, detail=False, chunk_size=None, progress=None, 
     (``row_id``, ``action``, ``messages``) and ``blocked`` repeats the ones a run would refuse.
     """
     rows = normalize_rows(rows)
-    if chunk_size is None:
-        chunk_size = definitions(client)["limits"]["validate_rows"]
+    limits = definitions(client)["limits"]
+    maximum = limits["validate_rows"]
+    size = maximum if chunk_size is None else min(chunk_size, maximum)
+    base = {"import_model": model, "detail": bool(detail)}
     merged = {"valid": True, "import_model": model, "summary": {}, "rows": [], "blocked": []}
-    for chunk in _chunks(rows, chunk_size):
-        payload = {"import_model": model, "rows": chunk, "detail": bool(detail)}
-        status, body = _post(client, "validate/", payload, sleep=sleep, notify=progress)
+    for chunk in _chunks(rows, size, limits["body_bytes"], **base):
+        payload = {**base, "rows": chunk}
+        status, body = _request(client, "validate/", payload, sleep=sleep, notify=progress)
         if status == 400:
             raise BatchImportError(_error_message(body, "The validation request was refused."), response=body)
         merged["valid"] = merged["valid"] and body["valid"]
@@ -332,33 +409,64 @@ def run(client, model, rows, state_file, chunk_size=DEFAULT_CHUNK_SIZE, import_i
     rows = normalize_rows(rows)
     if chunk_size < 1:
         raise ValueError("chunk_size must be at least 1.")
-    state = ImportState(state_file, client._base_url, model, import_id)
-    pending = [row for row in rows if state.status(row["row_id"]) not in SETTLED]
-    skipped = len(rows) - len(pending)
-    if progress and skipped:
-        progress(f"{skipped} rows already settled in {state.path}; {len(pending)} to send")
+    path = Path(state_file).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with FileLock(str(path) + ".lock", timeout=0):
+            info = definitions(client)
+            if not info.get("account_id"):
+                raise BatchImportError("This server cannot verify the import account. Update the server first.")
+            state = ImportState(path, client._base_url, model, import_id, account=info["account_id"], rows=rows)
+            return _resume(client, model, rows, state, info["limits"], chunk_size, progress, sleep)
+    except Timeout as exc:
+        raise BatchImportError(f"Another import is using {path}.") from exc
 
+
+def _resume(client, model, rows, state, limits, chunk_size, progress, sleep):
+    pending = [row for row in rows if state.status(row["row_id"]) not in SETTLED]
+    processed = len(rows) - len(pending)
+    if progress and processed:
+        progress(f"{processed} rows already settled in {state.path}; {len(pending)} to send")
+
+    base = {"import_model": model, "import_id": state.import_id}
+    size = min(chunk_size, limits["run_rows"])
+    # Check the whole input with the actual import_id before the first write.
+    chunks = deque(_chunks(pending, size, limits["body_bytes"], **base))
+    expires = state.started + timedelta(days=limits["result_retention_days"])
     stalled = 0
-    while pending:
-        chunk, pending = pending[:chunk_size], pending[chunk_size:]
-        payload = {"import_model": model, "import_id": state.import_id, "rows": chunk}
-        status, body = _post(client, "run/", payload, sleep=sleep, notify=progress)
+    while chunks:
+        chunk = chunks.popleft()
+        payload = {**base, "rows": chunk}
+        if datetime.now(timezone.utc) >= expires:
+            raise BatchImportError("Replay window expired. Reconcile this import against BrainSTEM before continuing.")
+        state.attempting(chunk)
+        status, body = _request(client, "run/", payload, sleep=sleep, notify=progress, expires=expires)
+        outcomes = body.get("rows")
+        # A refusal applies to new writes only. Never infer failure for rows from an earlier attempt.
+        if status == 200 or outcomes is not None:
+            if (body.get("import_id") != state.import_id or body.get("import_model") != model
+                    or not isinstance(outcomes, list)
+                    or any(not isinstance(item, dict) or item.get("status") not in STATUSES for item in outcomes)
+                    or [item.get("row_id") for item in outcomes] != [row["row_id"] for row in chunk]):
+                raise BatchImportError("Unexpected import response. Check the state file and retry the same import.")
+            state.record(outcomes)
         if status == 400:
             raise BatchImportError(
                 _error_message(body, "The server refused the request.") + f" State file: {state.path}",
                 validation=body.get("validation"), response=body,
             )
-        state.record(body["rows"])
-        again = {row["row_id"] for row in body["rows"] if row["status"] == "not_processed"}
+        again = [row for row, outcome in zip(chunk, outcomes) if outcome["status"] == "not_processed"]
         stalled = stalled + 1 if len(again) == len(chunk) else 0
         if stalled >= 3:
             raise BatchImportError(
                 "The server processed no row in three requests; continue the import later. "
                 f"State file: {state.path}"
             )
-        pending = [row for row in chunk if row["row_id"] in again] + pending
+        if again:
+            chunks.appendleft(again)
+        processed += len(chunk) - len(again)
         if progress:
-            progress(f"{len(rows) - len(pending)}/{len(rows)} rows settled")
+            progress(f"{processed}/{len(rows)} rows processed")
 
     return report(state, rows)
 

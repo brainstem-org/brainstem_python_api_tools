@@ -243,8 +243,8 @@ Problems raise `ExportError` with a readable message, for example when the proje
 
 `import_validate` and `import_rows` create many records from the rows of a table through the server's import
 endpoints, with the same validation and write rules as the import tool in the web app. They need a server that
-offers batch import (its reference page `batch-import.md` lists the import models, their columns and what each row
-outcome means) and a personal token that may write.
+offers account-aware batch import (see `batch-import.md`, reference format 1.6 or later). Validation works with
+read access. Running requires write access. Check the model page for any additional access requirements.
 
 ```python
 client.import_definitions()                # import models, limits and row statuses
@@ -267,19 +267,24 @@ if check["valid"]:
     print(report["summary"], report["needs_attention"])
 ```
 
-Any number of rows is accepted: the client splits them into requests, waits when the server's rate limit asks it to,
-and repeats a request that got no answer. Repeating is safe, because the server answers a row it has already written
-with its first outcome instead of writing it again.
+The client respects the server's row and byte limits, bounds retries and rate-limit waits, and locks each
+state file for a single writer. A run can append to existing records. Review the validation actions first.
+A returned update ID may identify an existing parent. Never delete that parent to undo an append.
+For collections, supply the existing collection UUID in `collection__id` to append missing sessions.
+Omit it when creating a collection. A name match alone cannot add sessions.
 
-**Continuing an import.** Call `import_rows` again with the same rows and the same state file: rows that are settled
-are skipped and the rest are sent. Keep the state file next to the source; it is the record of what the import
-created (`row_id`, `status` and the ids of the records). Rows are named `row-1`, `row-2`, ... by position unless you
-pass `{"row_id": ..., "values": {...}}`, so keep the order of the source unchanged between runs, or give your own ids.
+**Continuing an import.** Use the same server, account, model, input and state file. The journal stores row
+fingerprints before sending a request. Keep the row IDs stable and correct only rows confirmed unwritten.
+Plain dictionaries use positional IDs. Do not insert, remove or reorder those rows during an import.
+If the state is missing, damaged, from an older client or past the replay window, reconcile with BrainSTEM
+before taking further action. A missing file starts a new import and can create duplicates.
 
 **Rows that need attention** are listed in the report: `failed` (not written; correct the row and run again),
-`partial` (some of the row's records were written before it failed) and `unknown` (the server started the row and
-never recorded how it ended; look for its records before importing it again). A request with a blocked row is
+`partial` (some of the row's records were written before it failed) and `unknown` (an unavailable or pending
+outcome, so check the records before taking further action). A request with a blocked row is
 refused as a whole and raises `BatchImportError`, whose `validation` says which rows and why.
+On a retry, the state file keeps any earlier receipts returned with a refusal. Only correct rows the server
+confirmed were unwritten.
 
 Import one model at a time, records that others refer to first (projects, then subjects, then sessions, then what
 belongs to a session), and validate each model after the ones before it have been written.

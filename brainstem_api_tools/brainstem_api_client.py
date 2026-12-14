@@ -232,6 +232,9 @@ class BrainstemClient:
         self._session.mount("https://", HTTPAdapter(max_retries=_retry))
         self._session.mount("http://", HTTPAdapter(max_retries=_retry))
 
+        # Batch import handles 429 and transport failures within its own bounded retry loop.
+        self._session.mount(self._address + "private/import/", HTTPAdapter(max_retries=0))
+
         if anonymous:
             self._token = None
             return
