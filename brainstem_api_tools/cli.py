@@ -15,8 +15,8 @@ Usage examples
   brainstem save session --data '{"name":"New","projects":["<uuid>"]}'
   brainstem save session --id <uuid> --data '{"description":"updated"}'
   brainstem delete session --id <uuid>
-  brainstem import models
-  brainstem import fields sessions
+  brainstem reference batch-import.md
+  brainstem reference batch-import/sessions.md
   brainstem import validate sessions sessions.csv
   brainstem import run sessions sessions.csv --yes
 """
@@ -160,9 +160,6 @@ def _build_parser() -> argparse.ArgumentParser:
                     "batch-import.md) describes the models, columns and row outcomes.",
     )
     actions = p_import.add_subparsers(dest="import_command", required=True)
-    actions.add_parser("models", parents=[common], help="List the import models and their required columns.")
-    p_fields = actions.add_parser("fields", parents=[common], help="Print the columns of one import model.")
-    p_fields.add_argument("model", help="Import model, e.g. sessions.")
     p_lookup = actions.add_parser(
         "lookup", parents=[common], help="List the names a lookup column accepts.")
     p_lookup.add_argument("field", help="Column name, e.g. subject__strain.")
@@ -203,12 +200,6 @@ def _print_json(value):
 def _import_command(client, args, parser):
     """Run ``brainstem import ...``; returns the process exit code."""
     action = args.import_command
-    if action == "models":
-        _print_json(client.import_definitions())
-        return 0
-    if action == "fields":
-        _print_json(client.import_definitions(args.model))
-        return 0
     if action == "lookup":
         context = {}
         for expr in args.context:
@@ -231,7 +222,7 @@ def _import_command(client, args, parser):
     # run: only rows the state file does not already hold as settled are validated and sent
     state_path = args.state or f"{args.file}.{args.model}.import-state.jsonl"
     previous, todo = batch_import.preview(rows, state_path, client._base_url, args.model)
-    if previous and client.import_definitions().get("account_id") != previous.account:
+    if previous and batch_import.import_account(client) != previous.account:
         raise BatchImportError("This state file belongs to another account. Check the original import.")
     if not todo:
         report = batch_import.report(previous, rows)

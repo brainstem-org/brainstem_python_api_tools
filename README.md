@@ -246,14 +246,18 @@ endpoints, with the same validation and write rules as the import tool in the we
 offers account-aware batch import (see `batch-import.md`, reference format 1.6 or later). Validation works with
 read access. Running requires write access. Check the model page for any additional access requirements.
 
+Open `/reference/batch-import.md` and `/reference/batch-import/sessions.md` on your server to see models,
+columns and choices without signing in. The client reads limits from the public reference and verifies
+the account with `/api/auth/token/info/` before starting or resuming a write.
+
 ```python
-client.import_definitions()                # import models, limits and row statuses
-client.import_definitions("sessions")      # the columns of one model
 client.import_lookup("subject__strain", "C57", species="Mus musculus")
 
 rows = [
-    {"project__name": "Place cells", "session__name": "M03_2026-03-02", "session__subjects": "M03"},
-    {"project__name": "Place cells", "session__name": "M03_2026-03-03", "session__subjects": "M03"},
+    {"project__name": "Place cells", "session__name": "M03_2026-03-02", "session__session_type": "subject",
+     "session__subjects": "M03"},
+    {"project__name": "Place cells", "session__name": "M03_2026-03-03", "session__session_type": "subject",
+     "session__subjects": "M03"},
 ]
 
 # 1. Check every row. Nothing is written.
@@ -276,7 +280,7 @@ Omit it when creating a collection. A name match alone cannot add sessions.
 **Continuing an import.** Use the same server, account, model, input and state file. The journal stores row
 fingerprints before sending a request. Keep the row IDs stable and correct only rows confirmed unwritten.
 Plain dictionaries use positional IDs. Do not insert, remove or reorder those rows during an import.
-If the state is missing, damaged, from an older client or past the replay window, reconcile with BrainSTEM
+If the state is missing or damaged, the replay window has expired or cached receipts may be lost, check BrainSTEM
 before taking further action. A missing file starts a new import and can create duplicates.
 
 **Rows that need attention** are listed in the report: `failed` (not written; correct the row and run again),
@@ -292,8 +296,8 @@ belongs to a session), and validate each model after the ones before it have bee
 From a shell, with a CSV file (header = column names, optional `row_id` column) or a JSON Lines file:
 
 ```bash
-brainstem import models                          # import models and their required columns
-brainstem import fields sessions                 # columns of one model
+brainstem reference batch-import.md              # import models and their required columns
+brainstem reference batch-import/sessions.md     # columns of one model
 brainstem import validate sessions sessions.csv  # check only; exit code 2 when rows are blocked
 brainstem import run sessions sessions.csv       # validate, ask, then write; run again to continue
 ```

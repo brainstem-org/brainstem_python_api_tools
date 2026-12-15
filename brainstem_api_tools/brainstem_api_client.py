@@ -233,7 +233,8 @@ class BrainstemClient:
         self._session.mount("http://", HTTPAdapter(max_retries=_retry))
 
         # Batch import handles 429 and transport failures within its own bounded retry loop.
-        self._session.mount(self._address + "private/import/", HTTPAdapter(max_retries=0))
+        for path in (batch_import.IMPORT_PATH, batch_import.TOKEN_INFO, batch_import.API_SURFACE):
+            self._session.mount(base + path, HTTPAdapter(max_retries=0))
 
         if anonymous:
             self._token = None
@@ -677,17 +678,6 @@ class BrainstemClient:
     # Batch import
     # ------------------------------------------------------------------
 
-    def import_definitions(self, model: str = None) -> dict:
-        """Describe batch import on this server.
-
-        Without *model*: the import models with their required columns, the
-        limits and the row statuses. With *model* (for example ``'sessions'``):
-        every column of that model with the values it accepts on this server.
-        The server's reference page ``batch-import.md`` explains the workflow
-        (``client.agent_reference("batch-import.md")``).
-        """
-        return batch_import.definitions(self, model)
-
     def import_lookup(self, field: str, q: str = "", **context) -> list:
         """Return the names a lookup column accepts, among records you may use.
 
@@ -705,7 +695,7 @@ class BrainstemClient:
 
         Parameters
         ----------
-        model    : Import model, e.g. ``'subjects'`` (see ``import_definitions()``).
+        model    : Import model, e.g. ``'subjects'`` (see ``batch-import.md``).
         rows     : Dicts of column values, or ``{"row_id": ..., "values": {...}}``.
                    Rows without an id are numbered ``row-1``, ``row-2``, ...
         detail   : Also return each row's normalized values and resolved record ids.
@@ -725,8 +715,8 @@ class BrainstemClient:
         The outcome of every row (status and the ids of the records it wrote) is
         appended to *state_file* as the server reports it. Calling this again with
         the same rows and state file continues an interrupted import: rows already
-        written are skipped, and a request that was lost is repeated safely because
-        the server answers a row it has written with its first outcome.
+        written are skipped, and retries replay the first outcome while the server
+        retains the receipt. Reconcile uncertain rows if receipts may have been lost.
 
         Validate first (``import_validate``): the server refuses a request with a
         blocked row and raises ``BatchImportError`` here, with everything written

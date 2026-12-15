@@ -3,7 +3,7 @@
 The server takes a few rows per request (``/api/private/import/``, described on its reference page
 ``batch-import.md``). This module turns a table of any length into those requests: it splits the rows,
 waits out rate limits, retries lost requests, and keeps the outcome of every row in a state file, so
-an interrupted import continues where it stopped and no row is written twice.
+an interrupted import can continue while the server still holds its receipts.
 
 Use it through ``BrainstemClient.import_validate`` / ``import_rows`` or the ``brainstem import`` command.
 """
@@ -37,12 +37,15 @@ class BatchImportError(Exception):
         self.response = response
 
 
+IMPORT_PATH = "api/private/import/"
+TOKEN_INFO = "api/auth/token/info/"
+API_SURFACE = "reference/data/api_surface.json"
+
 #: Seconds allowed for one import request; the server ends a request at about 30 seconds.
 REQUEST_TIMEOUT = 90
 #: Rows per run request unless the caller says otherwise; the server's own limit is higher.
 DEFAULT_CHUNK_SIZE = 20
-#: Attempts for a request that got no answer (connection lost, timeout, 5xx). Repeating a run
-#: request is safe: the server answers rows it has already written with their first outcome.
+#: Attempts after a lost connection, timeout or 5xx. Replays rely on the server's cached receipts.
 MAX_ATTEMPTS = 5
 #: Total wait per request the runner accepts from a 429 before giving up, in seconds.
 MAX_RATE_LIMIT_WAIT = 900
@@ -304,7 +307,7 @@ def _check(resp, endpoint):
     return body
 
 
-def _get(client, endpoint, params):
+def _get(client, endpoint, params=None):
     status, body = _request(client, endpoint, params, get=True)
     if status == 400:
         raise ValueError(_error_message(body, "The request was refused."))
@@ -313,14 +316,16 @@ def _get(client, endpoint, params):
 
 def _request(client, endpoint, payload, sleep=time.sleep, notify=None, get=False, expires=None):
     """Budget transport retries and cumulative rate-limit waits separately."""
-    url = client._address + "private/import/" + endpoint
+    url = client._base_url + endpoint
     failures = waited = 0
     while True:
         if expires and datetime.now(timezone.utc) >= expires:
             raise BatchImportError("Replay window expired. Reconcile this import against BrainSTEM before continuing.")
         try:
             if get:
-                resp = client._session.get(url, params=payload, timeout=client.DEFAULT_TIMEOUT)
+                # Suppress the session's bearer token on public reference requests.
+                headers = {"Authorization": None} if endpoint == API_SURFACE else None
+                resp = client._session.get(url, params=payload, headers=headers, timeout=client.DEFAULT_TIMEOUT)
             else:
                 resp = client._session.post(url, json=payload, timeout=REQUEST_TIMEOUT)
         except (requests.ConnectionError, requests.Timeout) as exc:
@@ -331,10 +336,13 @@ def _request(client, endpoint, payload, sleep=time.sleep, notify=None, get=False
         if problem:
             failures += 1
             if failures >= MAX_ATTEMPTS:
-                raise BatchImportError(
-                    f"The server did not answer {endpoint} after {failures} attempts ({problem}). "
-                    "Nothing is lost: run the same import again to continue."
-                )
+                advice = "Try again later."
+                if endpoint == IMPORT_PATH + "run/":
+                    advice = (
+                        "Retry with the same state file. If the replay window has expired or cached receipts "
+                        "may have been lost, check the affected records in BrainSTEM first."
+                    )
+                raise BatchImportError(f"Request to {endpoint} failed after {failures} attempts ({problem}). {advice}")
             if notify:
                 notify(f"{problem}; trying again ({failures}/{MAX_ATTEMPTS - 1})")
             sleep(min(2 ** failures, 30))
@@ -356,15 +364,32 @@ def _request(client, endpoint, payload, sleep=time.sleep, notify=None, get=False
         return resp.status_code, _check(resp, endpoint)
 
 
-def definitions(client, model=None):
-    """The server's import models, or with *model* its columns; limits and row statuses either way."""
-    return _get(client, "definitions/", {"model": model} if model else None)
+def _limits(client):
+    """Read the public batch limits before sizing requests or resuming a write."""
+    surface = _get(client, API_SURFACE)
+    try:
+        limits = surface["batch_import"]["limits"]
+        for key in ("validate_rows", "run_rows", "body_bytes", "result_retention_days"):
+            if type(limits[key]) is not int or limits[key] < 1:
+                raise ValueError
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BatchImportError("Missing or invalid batch import limits in the server reference.") from exc
+    return limits
+
+
+def import_account(client):
+    """Keep the text account ID used in existing state files, even for numeric token claims."""
+    info = _get(client, TOKEN_INFO)
+    user_id = info.get("user_id")
+    if info.get("valid") is not True or type(user_id) not in (str, int) or not str(user_id).strip():
+        raise BatchImportError("The server could not verify the import account.")
+    return str(user_id)
 
 
 def lookup(client, field, q="", **context):
     """Names the lookup column *field* accepts, among records the account may use."""
     params = {"field": field, "q": q, **{key: value for key, value in context.items() if value}}
-    return _get(client, "lookup/", params)["results"]
+    return _get(client, IMPORT_PATH + "lookup/", params)["results"]
 
 
 def validate(client, model, rows, detail=False, chunk_size=None, progress=None, sleep=time.sleep):
@@ -374,14 +399,14 @@ def validate(client, model, rows, detail=False, chunk_size=None, progress=None, 
     (``row_id``, ``action``, ``messages``) and ``blocked`` repeats the ones a run would refuse.
     """
     rows = normalize_rows(rows)
-    limits = definitions(client)["limits"]
+    limits = _limits(client)
     maximum = limits["validate_rows"]
     size = maximum if chunk_size is None else min(chunk_size, maximum)
     base = {"import_model": model, "detail": bool(detail)}
     merged = {"valid": True, "import_model": model, "summary": {}, "rows": [], "blocked": []}
     for chunk in _chunks(rows, size, limits["body_bytes"], **base):
         payload = {**base, "rows": chunk}
-        status, body = _request(client, "validate/", payload, sleep=sleep, notify=progress)
+        status, body = _request(client, IMPORT_PATH + "validate/", payload, sleep=sleep, notify=progress)
         if status == 400:
             raise BatchImportError(_error_message(body, "The validation request was refused."), response=body)
         merged["valid"] = merged["valid"] and body["valid"]
@@ -413,11 +438,9 @@ def run(client, model, rows, state_file, chunk_size=DEFAULT_CHUNK_SIZE, import_i
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with FileLock(str(path) + ".lock", timeout=0):
-            info = definitions(client)
-            if not info.get("account_id"):
-                raise BatchImportError("This server cannot verify the import account. Update the server first.")
-            state = ImportState(path, client._base_url, model, import_id, account=info["account_id"], rows=rows)
-            return _resume(client, model, rows, state, info["limits"], chunk_size, progress, sleep)
+            account = import_account(client)
+            state = ImportState(path, client._base_url, model, import_id, account=account, rows=rows)
+            return _resume(client, model, rows, state, _limits(client), chunk_size, progress, sleep)
     except Timeout as exc:
         raise BatchImportError(f"Another import is using {path}.") from exc
 
@@ -440,7 +463,9 @@ def _resume(client, model, rows, state, limits, chunk_size, progress, sleep):
         if datetime.now(timezone.utc) >= expires:
             raise BatchImportError("Replay window expired. Reconcile this import against BrainSTEM before continuing.")
         state.attempting(chunk)
-        status, body = _request(client, "run/", payload, sleep=sleep, notify=progress, expires=expires)
+        status, body = _request(
+            client, IMPORT_PATH + "run/", payload, sleep=sleep, notify=progress, expires=expires,
+        )
         outcomes = body.get("rows")
         # A refusal applies to new writes only. Never infer failure for rows from an earlier attempt.
         if status == 200 or outcomes is not None:

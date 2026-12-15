@@ -40,21 +40,26 @@ def rows(count, prefix="s"):
     return [{"row_id": f"{prefix}{n}", "values": {"session__name": f"Session {n}"}} for n in range(1, count + 1)]
 
 
-def server_info(**overrides):
-    limits = {"validate_rows": 500, "run_rows": 50, "body_bytes": 2000000, "result_retention_days": 7}
-    return response(200, {"limits": {**limits, **overrides}, "account_id": "account-1"})
-
-
 class Server:
     """Answers validate and run requests the way the import endpoints do."""
 
     def __init__(self):
+        self.account = "account-1"
+        self.limits = {"validate_rows": 500, "run_rows": 50, "body_bytes": 2000000, "result_retention_days": 7}
         self.requests = []          # (endpoint, payload)
         self.written = {}           # (import_id, row_id) -> outcome
         self.blocked = set()        # row ids validation refuses
         self.failing = set()        # row ids whose write fails
         self.process_per_request = None
         self.scripted = []          # responses or exceptions returned before the real answer
+
+    def get(self, url, *, params, headers, timeout):
+        if url.endswith("/reference/data/api_surface.json"):
+            assert headers == {"Authorization": None}
+            return response(200, {"batch_import": {"limits": self.limits}})
+        assert url.endswith("/api/auth/token/info/")
+        assert headers is None
+        return response(200, {"valid": True, "user_id": self.account})
 
     def post(self, url, json=None, timeout=None):
         endpoint = url.rsplit("/import/", 1)[1]
@@ -122,7 +127,7 @@ def server():
 def client(server):
     client = BrainstemClient(token=TOKEN)
     with (patch.object(client._session, "post", side_effect=server.post),
-          patch.object(client._session, "get", return_value=server_info())):
+          patch.object(client._session, "get", side_effect=server.get)):
         yield client
 
 
@@ -182,20 +187,46 @@ class TestRows:
 
 
 # ---------------------------------------------------------------------------
-# definitions and lookups
+# public reference, account identity and lookups
 # ---------------------------------------------------------------------------
 
-class TestDefinitions:
-    def test_definitions_and_lookup_call_their_endpoints(self):
+class TestImportMetadata:
+    def test_lookup_passes_context(self):
         client = BrainstemClient(token=TOKEN)
-        answers = [response(200, {"models": {"sessions": {}}}), response(200, {"results": [{"label": "C57BL/6J"}]})]
-        with patch.object(client._session, "get", side_effect=answers) as get:
-            assert client.import_definitions("sessions") == {"models": {"sessions": {}}}
+        answer = response(200, {"results": [{"label": "C57BL/6J"}]})
+        with patch.object(client._session, "get", return_value=answer) as get:
             assert client.import_lookup("subject__strain", "C57", species="Mus musculus") == [{"label": "C57BL/6J"}]
-        assert get.call_args_list[0][0][0].endswith("/api/private/import/definitions/")
-        assert get.call_args_list[0][1]["params"] == {"model": "sessions"}
-        assert get.call_args_list[1][1]["params"] == {"field": "subject__strain", "q": "C57",
-                                                      "species": "Mus musculus"}
+        assert get.call_args.args[0].endswith("/api/private/import/lookup/")
+        assert get.call_args.kwargs["params"] == {"field": "subject__strain", "q": "C57", "species": "Mus musculus"}
+
+    def test_validation_only_needs_public_limits(self, client):
+        client.import_validate("sessions", rows(1))
+        client._session.get.assert_called_once()
+        assert client._session.get.call_args.args[0].endswith("/reference/data/api_surface.json")
+
+    def test_numeric_identity_matches_text_state(self, client, server, tmp_path):
+        server.account = 42
+        path = tmp_path / "state"
+        client.import_rows("sessions", rows(1), path)
+        assert json.loads(path.read_text().splitlines()[0])["account"] == "42"
+        server.account = "42"
+        assert client.import_rows("sessions", rows(1), path)["complete"]
+        assert len(server.run_requests()) == 1
+
+    @pytest.mark.parametrize("info", [{}, {"valid": False, "user_id": 1}, {"valid": True, "user_id": None}])
+    def test_unverified_account_stops_before_writing(self, client, server, tmp_path, info):
+        with patch.object(client._session, "get", return_value=response(200, info)):
+            with pytest.raises(BatchImportError, match="verify the import account"):
+                client.import_rows("sessions", rows(1), tmp_path / "state")
+        assert not server.run_requests()
+        assert not (tmp_path / "state").exists()
+
+    def test_missing_batch_limits_stop_before_writing(self, client, server, tmp_path):
+        server.limits.clear()
+        with pytest.raises(BatchImportError, match="limits"):
+            client.import_rows("sessions", rows(1), tmp_path / "state")
+        assert not server.run_requests()
+        assert not (tmp_path / "state").exists()
 
     def test_errors_are_explained(self):
         client = BrainstemClient(token=TOKEN)
@@ -208,7 +239,7 @@ class TestDefinitions:
         for answer, error, message in cases:
             with patch.object(client._session, "get", return_value=answer):
                 with pytest.raises(error, match=message):
-                    client.import_definitions("nonsense")
+                    client.import_lookup("nonsense")
 
 
 # ---------------------------------------------------------------------------
@@ -226,9 +257,8 @@ class TestValidate:
         assert [row["row_id"] for row in result["blocked"]] == ["s2", "s5"]
 
     def test_request_size_comes_from_the_server_limits(self, client, server):
-        limits = server_info(validate_rows=3)
-        with patch.object(client._session, "get", return_value=limits):
-            assert client.import_validate("sessions", rows(4))["valid"] is True
+        server.limits["validate_rows"] = 3
+        assert client.import_validate("sessions", rows(4))["valid"] is True
         assert [len(payload["rows"]) for _endpoint, payload in server.requests] == [3, 1]
 
     def test_a_refused_request_raises(self, client, server):
@@ -334,8 +364,22 @@ class TestRun:
 
     def test_no_answer_at_all_gives_up_and_says_how_to_continue(self, client, server, tmp_path):
         server.scripted = [requests.ConnectionError("down")] * batch_import.MAX_ATTEMPTS
-        with pytest.raises(BatchImportError, match="run the same import again"):
+        with pytest.raises(BatchImportError, match="Retry with the same state file") as error:
             self.run(client, tmp_path)
+        assert "If the replay window has expired or cached receipts may have been lost" in str(error.value)
+
+    @pytest.mark.parametrize("endpoint", [
+        batch_import.API_SURFACE, batch_import.TOKEN_INFO, "api/private/import/lookup/", "api/private/import/validate/",
+    ])
+    def test_non_write_failures_only_suggest_retrying_later(self, client, endpoint):
+        get = not endpoint.endswith("validate/")
+        method = client._session.get if get else client._session.post
+        method.side_effect = requests.Timeout()
+        with pytest.raises(BatchImportError, match="Try again later") as error:
+            batch_import._request(client, endpoint, {}, get=get, sleep=no_sleep)
+        assert method.call_count == batch_import.MAX_ATTEMPTS
+        assert "receipts" not in str(error.value)
+        assert "state file" not in str(error.value)
 
     def test_a_blocked_row_stops_the_import_and_keeps_what_was_written(self, client, server, tmp_path):
         server.blocked = {"s3"}
@@ -408,7 +452,7 @@ class TestRun:
         with pytest.raises(BatchImportError, match="belongs to another import"):
             batch_import.run(client, "subjects", rows(1), tmp_path / "state.jsonl", sleep=no_sleep)
         other = BrainstemClient(token=TOKEN, url="http://127.0.0.1:8000")
-        with (patch.object(other._session, "get", return_value=server_info()),
+        with (patch.object(other._session, "get", side_effect=server.get),
               pytest.raises(BatchImportError, match="belongs to another import")):
             batch_import.run(other, "sessions", rows(1), tmp_path / "state.jsonl", sleep=no_sleep)
         not_state = tmp_path / "notes.jsonl"
@@ -449,15 +493,6 @@ class TestCLI:
     def state_file(self, source):
         return source.with_name(source.name + ".sessions.import-state.jsonl")
 
-    def test_models_and_fields_print_the_definitions(self, capsys):
-        client = MagicMock()
-        client.import_definitions.return_value = {"models": {"sessions": {"label": "Sessions"}}}
-        assert self.cli(["models"], client) == 0
-        client.import_definitions.assert_called_with()
-        assert self.cli(["fields", "sessions"], client) == 0
-        client.import_definitions.assert_called_with("sessions")
-        assert '"Sessions"' in capsys.readouterr().out
-
     def test_lookup_passes_context(self):
         client = MagicMock()
         client.import_lookup.return_value = []
@@ -466,41 +501,40 @@ class TestCLI:
 
     def test_validate_exits_2_when_rows_are_blocked(self, client, server, source, capsys):
         server.blocked = {"row-3"}
-        with patch.object(client._session, "get", return_value=server_info()):
-            assert self.cli(["validate", "sessions", str(source)], client) == 2
+        assert self.cli(["validate", "sessions", str(source)], client) == 2
         assert json.loads(capsys.readouterr().out)["blocked"][0]["row_id"] == "row-3"
         assert server.run_requests() == []
 
     def test_run_writes_nothing_without_confirmation(self, client, server, source, capsys):
-        with patch.object(client._session, "get", return_value=server_info()):
-            assert self.cli(["run", "sessions", str(source)], client) == 1
+        assert self.cli(["run", "sessions", str(source)], client) == 1
         assert "--yes" in capsys.readouterr().err
         assert server.run_requests() == []
         assert not self.state_file(source).exists()
 
     def test_run_writes_nothing_when_a_row_is_blocked(self, client, server, source):
         server.blocked = {"row-2"}
-        with patch.object(client._session, "get", return_value=server_info()):
-            assert self.cli(["run", "sessions", str(source), "--yes"], client) == 2
+        assert self.cli(["run", "sessions", str(source), "--yes"], client) == 2
         assert server.run_requests() == []
 
     def test_run_validates_writes_and_continues(self, client, server, source, capsys):
-        with patch.object(client._session, "get", return_value=server_info()):
-            assert self.cli(["run", "sessions", str(source), "--yes", "--chunk-size", "2"], client) == 0
-            report = json.loads(capsys.readouterr().out)
-            assert report["summary"] == {"created": 3}
-            assert report["state_file"] == str(self.state_file(source))
-            assert [len(payload["rows"]) for payload in server.run_requests()] == [2, 1]
+        assert self.cli(["run", "sessions", str(source), "--yes", "--chunk-size", "2"], client) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["summary"] == {"created": 3}
+        assert report["state_file"] == str(self.state_file(source))
+        assert [len(payload["rows"]) for payload in server.run_requests()] == [2, 1]
 
-            # A second run finds everything settled: no validation, no confirmation, no request.
-            server.requests.clear()
-            assert self.cli(["run", "sessions", str(source)], client) == 0
-            assert server.requests == []
+        # Even a settled import checks the account before showing the report.
+        server.account = "another-account"
+        assert self.cli(["run", "sessions", str(source)], client) == 1
+        assert "another account" in capsys.readouterr().err
+        server.account = "account-1"
+        server.requests.clear()
+        assert self.cli(["run", "sessions", str(source)], client) == 0
+        assert server.requests == []
 
     def test_run_exits_1_when_rows_need_attention(self, client, server, source):
         server.failing = {"row-3"}
-        with patch.object(client._session, "get", return_value=server_info()):
-            assert self.cli(["run", "sessions", str(source), "--yes"], client) == 1
+        assert self.cli(["run", "sessions", str(source), "--yes"], client) == 1
 
     def test_a_missing_file_is_an_error_not_a_traceback(self, client, tmp_path, capsys):
         assert self.cli(["validate", "sessions", str(tmp_path / "nope.csv")], client) == 1
@@ -540,12 +574,14 @@ def test_source_and_account_are_bound_even_after_timeout(client, server, tmp_pat
     for changed in ([{"name": "b"}], [{"name": "b"}, {"name": "a"}]):
         with pytest.raises(BatchImportError, match="changed"):
             client.import_rows("sessions", changed, path)
-    info = server_info()
-    info.json.return_value["account_id"] = "account-2"
-    client._session.get.return_value = info
+    server.account = "account-2"
     with pytest.raises(BatchImportError, match="another account"):
         client.import_rows("sessions", [{"name": "a"}], path)
-    client._session.get.return_value = server_info(result_retention_days=0)
+    server.account = "account-1"
+    lines = path.read_text().splitlines()
+    header = json.loads(lines[0])
+    header["started"] = "2020-01-01T00:00:00+00:00"
+    path.write_text("\n".join([json.dumps(header), *lines[1:]]) + "\n")
     with pytest.raises(BatchImportError, match="expired"):
         client.import_rows("sessions", [{"name": "a"}], path)
     assert not server.run_requests()
@@ -564,7 +600,7 @@ def test_correct_only_failed_rows(client, server, tmp_path):
 
 
 def test_request_limits_include_json_overhead_and_unicode(client, server, tmp_path):
-    client._session.get.return_value = server_info(run_rows=2, body_bytes=220)
+    server.limits.update(run_rows=2, body_bytes=220)
     data = [{"name": "測" * 10}] * 4
     client.import_validate("sessions", data)
     client.import_rows("sessions", data, tmp_path / "state", chunk_size=100)
@@ -572,7 +608,7 @@ def test_request_limits_include_json_overhead_and_unicode(client, server, tmp_pa
     assert len(server.run_requests()) == 4
     with pytest.raises(BatchImportError, match="byte limit"):
         client.import_validate("sessions", [{"name": "x" * 220}])
-    client._session.get.return_value = server_info(run_rows=2)
+    server.limits.update(run_rows=2, body_bytes=2000000)
     client.import_rows("sessions", data, tmp_path / "second", chunk_size=100)
     assert len(server.run_requests()[-1]["rows"]) == 2
 
@@ -582,13 +618,13 @@ def test_repeated_throttling_is_bounded_for_get_and_post(client, server, tmp_pat
     server.scripted = [limited, limited]
     with pytest.raises(BatchImportError, match="Rate limited"):
         batch_import.run(client, "sessions", rows(1), tmp_path / "state", sleep=no_sleep)
-    client._session.get.return_value = response(429, {}, {"Retry-After": "901"})
+    client._session.get.side_effect = [response(429, {}, {"Retry-After": "901"})]
     with pytest.raises(BatchImportError, match="Rate limited"):
-        client.import_definitions()
+        client.import_lookup("project__name")
     assert client._session.get_adapter(RUN_URL).max_retries.total == 0
 
 def test_oversized_last_row_can_be_corrected_before_any_write(client, server, tmp_path):
-    client._session.get.return_value = server_info(body_bytes=220)
+    server.limits.update(body_bytes=220)
     data = [{"name": "a"}, {"name": "b"}, {"name": "x" * 100}]
     path = tmp_path / "state"
     assert client.import_validate("sessions", data)["valid"]
