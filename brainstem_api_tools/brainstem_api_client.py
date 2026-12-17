@@ -15,6 +15,8 @@ from requests.adapters import HTTPAdapter
 from requests.models import Response
 from urllib3.util.retry import Retry
 
+from . import batch_import
+
 
 # ---------------------------------------------------------------------------
 # Model → app routing table (single source of truth)
@@ -229,6 +231,10 @@ class BrainstemClient:
         _retry = Retry(total=3, backoff_factor=0.5, status_forcelist={502, 503, 504})
         self._session.mount("https://", HTTPAdapter(max_retries=_retry))
         self._session.mount("http://", HTTPAdapter(max_retries=_retry))
+
+        # Batch import handles 429 and transport failures within its own bounded retry loop.
+        for path in (batch_import.IMPORT_PATH, batch_import.TOKEN_INFO, batch_import.API_SURFACE):
+            self._session.mount(base + path, HTTPAdapter(max_retries=0))
 
         if anonymous:
             self._token = None
@@ -667,6 +673,73 @@ class BrainstemClient:
         if resp.status_code in (400, 409, 410, 429) and is_json:
             raise ExportError(resp.json().get("detail", resp.reason))
         resp.raise_for_status()
+
+    # ------------------------------------------------------------------
+    # Batch import
+    # ------------------------------------------------------------------
+
+    def import_lookup(self, field: str, q: str = "", **context) -> list:
+        """Return the names a lookup column accepts, among records you may use.
+
+        Parameters
+        ----------
+        field   : Column name, e.g. ``'subject__strain'``.
+        q       : Text the name should contain.
+        context : Values of the columns this one depends on, e.g. ``species='Mus musculus'``.
+        """
+        return batch_import.lookup(self, field, q, **context)
+
+    def import_validate(self, model: str, rows: list, detail: bool = False,
+                        progress=None) -> dict:
+        """Check rows against the server's import rules without writing anything.
+
+        Parameters
+        ----------
+        model    : Import model, e.g. ``'subjects'`` (see ``batch-import.md``).
+        rows     : Dicts of column values, or ``{"row_id": ..., "values": {...}}``.
+                   Rows without an id are numbered ``row-1``, ``row-2``, ...
+        detail   : Also return each row's normalized values and resolved record ids.
+        progress : Optional callable receiving progress messages.
+
+        Returns ``{"valid", "import_model", "summary", "rows", "blocked"}``; ``blocked``
+        lists the rows a run would refuse, each with ``messages`` saying why. Any number
+        of rows is accepted: they are validated in several requests.
+        """
+        return batch_import.validate(self, model, rows, detail=detail, progress=progress)
+
+    def import_rows(self, model: str, rows: list, state_file: str,
+                    chunk_size: int = batch_import.DEFAULT_CHUNK_SIZE,
+                    import_id: str = None, progress=None) -> dict:
+        """Create records from rows, a few per request, and return a report.
+
+        The outcome of every row (status and the ids of the records it wrote) is
+        appended to *state_file* as the server reports it. Calling this again with
+        the same rows and state file continues an interrupted import: rows already
+        written are skipped, and retries replay the first outcome while the server
+        retains the receipt. Reconcile uncertain rows if receipts may have been lost.
+
+        Validate first (``import_validate``): the server refuses a request with a
+        blocked row and raises ``BatchImportError`` here, with everything written
+        before it recorded in the state file.
+
+        Parameters
+        ----------
+        model      : Import model, e.g. ``'sessions'``.
+        rows       : As for ``import_validate``; keep row ids stable between calls.
+        state_file : Path of the JSON Lines file that records this import. Use one
+                     per source file and import model, and keep it with the source.
+        chunk_size : Rows per request (default 20; the server allows more).
+        import_id  : Identifier of the import; generated and stored in the state
+                     file when omitted.
+        progress   : Optional callable receiving progress messages.
+
+        Returns ``{"import_model", "import_id", "state_file", "total", "summary",
+        "complete", "needs_attention"}``. ``needs_attention`` lists rows that are
+        ``failed`` (correct and run again), ``partial`` (some records were written)
+        or ``unknown`` (check BrainSTEM before importing them again).
+        """
+        return batch_import.run(self, model, rows, state_file, chunk_size=chunk_size,
+                                import_id=import_id, progress=progress)
 
     # ------------------------------------------------------------------
     # Agent reference

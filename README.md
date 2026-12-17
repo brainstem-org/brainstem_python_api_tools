@@ -239,6 +239,72 @@ Both exports have this structure:
 
 Problems raise `ExportError` with a readable message, for example when the project or session doesn't exist or you can't read it, a background job fails, or the server doesn't support exports yet.
 
+## Batch import
+
+`import_validate` and `import_rows` create many records from the rows of a table through the server's import
+endpoints, with the same validation and write rules as the import tool in the web app. They need a server that
+offers account-aware batch import (see `batch-import.md`, reference format 1.6 or later). Validation works with
+read access. Running requires write access. Check the model page for any additional access requirements.
+
+Open `/reference/batch-import.md` and `/reference/batch-import/sessions.md` on your server to see models,
+columns and choices without signing in. The client reads limits from the public reference and verifies
+the account with `/api/auth/token/info/` before starting or resuming a write.
+
+```python
+client.import_lookup("subject__strain", "C57", species="Mus musculus")
+
+rows = [
+    {"project__name": "Place cells", "session__name": "M03_2026-03-02", "session__session_type": "subject",
+     "session__subjects": "M03"},
+    {"project__name": "Place cells", "session__name": "M03_2026-03-03", "session__session_type": "subject",
+     "session__subjects": "M03"},
+]
+
+# 1. Check every row. Nothing is written.
+check = client.import_validate("sessions", rows)
+for row in check["blocked"]:
+    print(row["row_id"], [m["message"] for m in row["messages"]])
+
+# 2. Write, a few rows per request. Every row's outcome goes to the state file as it happens.
+if check["valid"]:
+    report = client.import_rows("sessions", rows, state_file="sessions.import-state.jsonl", progress=print)
+    print(report["summary"], report["needs_attention"])
+```
+
+The client respects the server's row and byte limits, bounds retries and rate-limit waits, and locks each
+state file for a single writer. A run can append to existing records. Review the validation actions first.
+A returned update ID may identify an existing parent. Never delete that parent to undo an append.
+For collections, supply the existing collection UUID in `collection__id` to append missing sessions.
+Omit it when creating a collection. A name match alone cannot add sessions.
+
+**Continuing an import.** Use the same server, account, model, input and state file. The journal stores row
+fingerprints before sending a request. Keep the row IDs stable and correct only rows confirmed unwritten.
+Plain dictionaries use positional IDs. Do not insert, remove or reorder those rows during an import.
+If the state is missing or damaged, the replay window has expired or cached receipts may be lost, check BrainSTEM
+before taking further action. A missing file starts a new import and can create duplicates.
+
+**Rows that need attention** are listed in the report: `failed` (not written; correct the row and run again),
+`partial` (some of the row's records were written before it failed) and `unknown` (an unavailable or pending
+outcome, so check the records before taking further action). A request with a blocked row is
+refused as a whole and raises `BatchImportError`, whose `validation` says which rows and why.
+On a retry, the state file keeps any earlier receipts returned with a refusal. Only correct rows the server
+confirmed were unwritten.
+
+Import one model at a time, records that others refer to first (projects, then subjects, then sessions, then what
+belongs to a session), and validate each model after the ones before it have been written.
+
+From a shell, with a CSV file (header = column names, optional `row_id` column) or a JSON Lines file:
+
+```bash
+brainstem reference batch-import.md              # import models and their required columns
+brainstem reference batch-import/sessions.md     # columns of one model
+brainstem import validate sessions sessions.csv  # check only; exit code 2 when rows are blocked
+brainstem import run sessions sessions.csv       # validate, ask, then write; run again to continue
+```
+
+`brainstem import run` keeps its state in `<file>.<model>.import-state.jsonl` (`--state` to choose), asks before
+writing unless `--yes` is given, and prints the report as JSON.
+
 ## Agent reference
 
 The server describes its own API and data model (resources, fields, relationships, JSON schemas, guides) at
