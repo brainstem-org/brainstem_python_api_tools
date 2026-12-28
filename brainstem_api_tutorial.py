@@ -156,11 +156,31 @@ public_client = BrainstemClient(anonymous=True)
 public_projects = public_client.load("project", portal="public", load_all=True)
 
 
+# Extra fields
+
+## Extra fields are named, typed values (nTrials, spikeSorted, ...) defined for
+## a project. Their definitions are the model "extrafield". A record returns its
+## values by name in extra_fields, with the units in extra_field_units;
+## free_form_fields holds the keys and values that have no definition.
+definitions = client.load("extrafield", load_all=True)["extrafields"]
+session = client.load("session", id="<YOUR_SESSION_UUID>").json()["session"]
+print(session["extra_fields"], session["extra_field_units"], session["free_form_fields"])
+
+## Filter a list on the value of an extra field (the name must be an extra field
+## you can read, here nTrials), or on a free-form key.
+output5 = client.load("session", filters={"extra_fields.nTrials.gt": 100}).json()
+output5 = client.load("session", filters={"free_form_fields.rig": "B"}).json()
+
+## On saving, extra_fields is merged: values you do not send stay, and None
+## removes one. free_form_fields is replaced as a whole.
+# client.save("session", id="<YOUR_SESSION_UUID>", data={"extra_fields": {"nTrials": 120}})
+
+
 # Exporting a project or a session
 
-## An export is one JSON document (format 2.x) with every record of the project
-## or session you may read. Pass background=True for large projects: the server
-## builds the file as a job and the client waits for it.
+## An export is one JSON document (format 3.0 on www.brainstem.org) with every
+## record of the project or session you may read. Pass background=True for large
+## projects: the server builds the file as a job and the client waits for it.
 export = client.export_project("<YOUR_PROJECT_UUID>")
 print(export["export_info"]["record_count"], "records")
 session_export = client.export_session("<YOUR_SESSION_UUID>", background=True)

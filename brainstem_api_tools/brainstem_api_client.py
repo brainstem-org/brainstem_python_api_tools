@@ -30,6 +30,7 @@ _MODEL_TO_APP: dict = {
     "collection": "stem",
     "collectionsession": "stem",
     "epoch": "stem",
+    "extrafield": "stem",
     "project": "stem",
     "projectgroupmembershipinvitation": "stem",
     "projectmembershipinvitation": "stem",
@@ -373,7 +374,11 @@ class BrainstemClient:
                    *include* does.
         filters  : Dict of field filters, e.g. ``{'name.icontains': 'rat'}``.
                    Supports ``.icontains``, ``.startswith``, ``.endswith``,
-                   ``.gt``, ``.gte``, ``.lt``, ``.lte``.
+                   ``.gt``, ``.gte``, ``.lt``, ``.lte``, ``.in`` (pass a list),
+                   ``.range`` and ``.isnull``. A key is sent unchanged as
+                   ``filter{<key>}``, so the value of an extra field is
+                   filtered with ``{'extra_fields.nTrials.gt': 100}`` and a
+                   free-form key with ``{'free_form_fields.rig': 'B'}``.
         sort     : List of fields to sort by. Prefix with ``'-'`` for descending.
         include  : Related fields to sideload, e.g. ``['dataacquisition', 'behaviors']``.
                    Their records are returned as extra lists next to the main
@@ -519,6 +524,14 @@ class BrainstemClient:
            the record without ``include`` first, e.g.
            ``client.load('session', id=uid).json()``, and change that list.
 
+        Extra fields are the exception to "sent replaces": ``extra_fields``
+        (the values of the extra fields defined for the record, as
+        ``{name: value}``) is merged, so a name you leave out keeps its value
+        and ``None`` removes it. A name must be an extra field you can read
+        (model ``'extrafield'``). ``free_form_fields`` (keys and values without
+        a definition) is replaced as a whole, so send every key you want to
+        keep. ``extra_field_units`` and ``extra_field_ids`` are read-only.
+
         Parameters
         ----------
         model   : Model name string or ``ModelType`` member, e.g. ``'session'``.
@@ -609,8 +622,11 @@ class BrainstemClient:
                        poll_interval: float = 5.0, timeout: float = 3600) -> dict:
         """Export a project as the server's versioned JSON export.
 
-        Returns the same payload as the JSON download on the BrainSTEM website
-        (format documented in the server's ``docs/project-export-format.md``)::
+        Returns the same payload as the JSON download on the BrainSTEM website.
+        The server documents the format on its reference pages
+        ``guides/export.md`` and ``export-format.md`` (see ``agent_reference``);
+        www.brainstem.org writes format 3.0. The client returns the document
+        as the server sent it and does not depend on the format version::
 
             {
               "export_info": {"format_version", "exported_at", "scope",
@@ -622,6 +638,14 @@ class BrainstemClient:
 
         Each record has the shape ``{"model", "pk", "fields"}``. Exporting
         requires read access to the project.
+
+        Since format 3.0 the extra fields the records use are
+        ``stem.extrafield`` records, and each value is a record of its own
+        (``stem.sessionfieldvalue``, ``stem.subjectfieldvalue``,
+        ``modules.behaviorfieldvalue``, ...) written after the record it
+        belongs to. Keys and values without a definition are in a record's
+        ``free_form_fields``, which files numbered 2.x call
+        ``extra_content_json``.
 
         Parameters
         ----------
@@ -1328,20 +1352,25 @@ class BrainstemClient:
                          name: str = None,
                          filters: dict = None, sort: list = None,
                          include: list = None, limit: int = None,
-                         offset: int = None, load_all: bool = False):
+                         offset: int = None, load_all: bool = False,
+                         title: str = None):
         """Load publication record(s).
 
         Parameters
         ----------
-        name : Filter by name (case-insensitive contains).
+        title : Filter by title (case-insensitive contains).
+        name  : Older name of *title*; a publication has a ``title`` and no
+                ``name`` field, so this is sent as a title filter too.
         """
+        if title is not None and name is not None:
+            raise TypeError("Pass either title or name (its older name), not both.")
         return self._convenience_load(
             "publication",
             default_include=[],
-            filter_map={"name": "name.icontains"},
+            filter_map={"title": "title.icontains"},
             portal=portal, id=id, filters=filters, sort=sort, include=include,
             limit=limit, offset=offset, load_all=load_all,
-            name=name,
+            title=title if title is not None else name,
         )
 
     def load_laboratory(self, portal="private", id: str = None,

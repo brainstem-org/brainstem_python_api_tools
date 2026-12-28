@@ -183,8 +183,51 @@ for region in subregions:
 
 `brainregion` and `load_brainregion()` are deprecated names for `anatomicalregion` and `load_anatomicalregion()`. They still work, with a `FutureWarning`, and load anatomical regions.
 
+### Extra fields
+
+**Extra fields** are named, typed values such as `nTrials` or `spikeSorted`. One is defined once, for a
+project (or for the stock of an inventory or the equipment of a setup), and the project's sessions, subjects,
+specimen sets and the records under them then carry a value for it. The definitions are the `extrafield`
+model. Records that carry extra fields return four fields:
+
+| Field | Holds | On `save()` |
+|---|---|---|
+| `extra_fields` | values of the defined extra fields, as `{name: value}` | merged: a name you leave out keeps its value, `None` removes it |
+| `extra_field_units` | unit per name, for the extra fields that have one | read-only |
+| `extra_field_ids` | ids of the `extrafield` records behind the values, as far as you may open them | read-only |
+| `free_form_fields` | keys and values without a definition | replaced as a whole: send every key you want to keep |
+
+```python
+# The extra fields you can read, with label, type, unit and options
+definitions = client.load('extrafield', filters={'record_kind': 'session'}, load_all=True)['extrafields']
+
+# Values come back by name; sideload the definitions behind them with include
+loaded = client.load('session', id='<session-uuid>', include=['extra_field_ids']).json()
+print(loaded['session']['extra_fields'], loaded['session']['extra_field_units'])
+
+# Filter on a value. It is compared as the extra field's type (number, date, yes/no, text or choice).
+many_trials = client.load('session', filters={'extra_fields.nTrials.gt': 100}, load_all=True)
+without_value = client.load('session', filters={'extra_fields.nTrials.isnull': 'true'}, load_all=True)
+rig_b = client.load('session', filters={'free_form_fields.rig': 'B'}, load_all=True)
+
+# Set one value and remove another; the other extra fields of the record stay as they are
+client.save('session', id='<session-uuid>', data={'extra_fields': {'nTrials': 120, 'criterionReached': None}})
+```
+
+A name is the extra field's `key`. Where you can read two extra fields with the same key, the bare key names
+the standard one, or else the oldest, and the other is named `<key>__<first eight characters of its id>`. The
+server refuses a name that is no extra field you can read, in a filter and in `save()`; a value without a
+definition belongs in `free_form_fields`. In a batch import the free keys go in the model's
+`<record>__free_form_fields` column, as a JSON object (see the model pages).
+
+`free_form_fields` is what `extra_fields` held before BrainSTEM had defined extra fields: if your scripts wrote
+free keys to `extra_fields`, write them to `free_form_fields` now, or define the extra field first.
+
 ### Known limitations
 
+- The `extrafield` model, `extra_field_units`, `extra_field_ids`, `free_form_fields` and the
+  `extra_fields.<name>` / `free_form_fields.<key>` filters need a server with defined extra fields (export
+  format 3.0), such as www.brainstem.org. `client.load('extrafield')` needs version 2.3.0 of this client.
 - Specimen-era models (specimen sets, specimens, experimental interfaces, material usages, anatomical regions, ...), `popular_name` and region descendants need a server with the specimen release. Older servers answer 404 for those models and 400 for a `popular_name` filter.
 - `offset` must be a multiple of the page size (`limit`, default 100), and a page holds at most 500 records. Use `load_all=True` to get everything.
 - Lists read with `include` show only the related records you may read; see the note on `save` above.
@@ -239,7 +282,7 @@ Both exports have this structure:
 ```text
 {
   "export_info": {
-    "format_version": "2.2",
+    "format_version": "3.0",
     "exported_at": "<ISO 8601 UTC timestamp>",
     "scope": "project",              # or "session"
     "project_id": "<project uuid>",  # null for a session export
@@ -262,7 +305,17 @@ Both exports have this structure:
 - `records` is keyed by model label (`app_label.model_name`). Every label is always present, with an empty list when there are no such records.
 - Links to other records are primary keys. Many-to-many links are sorted lists of primary keys. Referenced catalog entries (species, brain regions, suppliers, ...) and users (names only) are included in the file.
 - Lab resources (setups, data storages, equipment, protocols, ...) are included when you can read them and the exported records use them. Two people exporting the same project can therefore get different lab resources. Referenced lab resources you cannot read are listed by name in `export_info['restricted']`.
-- A minor format version (2.1, 2.2, ...) only adds labels and keys, so ignore any you don't recognise.
+- Extra fields (format 3.0 and later): `stem.extrafield` holds the extra fields the exported records use, and
+  every value is a record of its own, written right after the record it belongs to (`stem.sessionfieldvalue`,
+  `stem.subjectfieldvalue`, `modules.behaviorfieldvalue`, ...). It names the record, the `definition` and the
+  value in the column of its type (`value_number`, `value_integer`, `value_text`, `value_boolean` or
+  `value_date`). Keys and values without a definition are in the record's `free_form_fields`.
+- www.brainstem.org writes format 3.0. A minor format version (3.1, ...) only adds labels and keys, so ignore
+  any you don't recognise. A major version changes names: 3.0 renamed `extra_content_json` to
+  `free_form_fields`, so code that reads a file numbered 2.x finds the free keys under the old name. The
+  client returns the export as the server sent it and works with every version; check
+  `export_info['format_version']` in code that reads the records. The server's reference page
+  `export-format.md` (`brainstem reference export-format.md`) lists every label.
 
 Problems raise `ExportError` with a readable message, for example when the project or session doesn't exist or you can't read it, a background job fails, or the server doesn't support exports yet.
 

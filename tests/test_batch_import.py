@@ -170,10 +170,10 @@ class TestRows:
 
     def test_json_lines_accept_values_or_identified_rows(self, tmp_path):
         path = tmp_path / "rows.jsonl"
-        path.write_text('{"session__name": "A", "session__extra_content": {"k": 1}}\n\n'
+        path.write_text('{"session__name": "A", "session__free_form_fields": {"k": 1}}\n\n'
                         '{"row_id": "x", "values": {"session__name": "B"}}\n', encoding="utf-8")
         assert batch_import.read_rows(path) == [
-            {"row_id": "row-1", "values": {"session__name": "A", "session__extra_content": {"k": 1}}},
+            {"row_id": "row-1", "values": {"session__name": "A", "session__free_form_fields": {"k": 1}}},
             {"row_id": "x", "values": {"session__name": "B"}},
         ]
 
