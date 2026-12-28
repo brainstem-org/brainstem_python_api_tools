@@ -11,6 +11,7 @@ import json
 import pytest
 import requests
 from unittest.mock import MagicMock, patch, PropertyMock
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from brainstem_api_tools.brainstem_api_client import (
     BrainstemClient,
@@ -255,7 +256,7 @@ class TestLoad:
     @pytest.mark.parametrize("model,expected_app", [
         *[(m, "stem") for m in [
             "specimenset", "specimen", "epoch", "sessiondatastorage",
-            "collectionsession", "cohortsubject"]],
+            "collectionsession", "cohortsubject", "extrafield"]],
         *[(m, "modules") for m in [
             "experimentalinterface", "experimentalinterfacetemplate", "materialusage",
             "materialusagetemplate", "specimenprocedure", "specimenproceduretemplate",
@@ -272,6 +273,54 @@ class TestLoad:
         self._mock_get()
         self.client.load(model)
         assert f"/api/private/{expected_app}/{model}/" in self.client._session.get.call_args[0][0]
+
+    def test_extrafield_routed_on_both_portals(self):
+        self._mock_get({"extrafields": []})
+        self.client.load("extrafield")
+        assert self.client._session.get.call_args[0][0] == (
+            "https://www.brainstem.org/api/private/stem/extrafield/")
+        self.client.load(ModelType.extrafield, portal="public")
+        assert self.client._session.get.call_args[0][0] == (
+            "https://www.brainstem.org/api/public/stem/extrafield/")
+
+    @pytest.mark.parametrize("key", [
+        "extra_fields.nTrials.gt",
+        "extra_fields.nTrials",
+        "extra_fields.nTrials.isnull",
+        "extra_fields.trialCount__3f9a2c1b.range",
+        "-extra_fields.nTrials.gte",
+        "free_form_fields.rig",
+        "free_form_fields.rig.icontains",
+    ])
+    def test_extra_field_filter_keys_pass_through_unchanged(self, key):
+        self._mock_get()
+        self.client.load("session", filters={key: 100})
+        params = self.client._session.get.call_args[1]["params"]
+        assert params == {f"filter{{{key}}}": 100}
+
+    def test_extra_field_filters_reach_the_wire_unchanged(self):
+        # Through requests' own URL encoding: the server reads the key after percent-decoding.
+        sent = MagicMock(return_value=mock_response(200, {"sessions": []}))
+        self.client._session.send = sent
+        self.client.load("session", filters={
+            "extra_fields.nTrials.gt": 100,
+            "extra_fields.priority.in": ["High", "Medium"],
+            "free_form_fields.rig": "B",
+        })
+        url = sent.call_args[0][0].url
+        assert urlsplit(url).path == "/api/private/stem/session/"
+        assert parse_qsl(urlsplit(url).query) == [
+            ("filter{extra_fields.nTrials.gt}", "100"),
+            ("filter{extra_fields.priority.in}", "High"),
+            ("filter{extra_fields.priority.in}", "Medium"),
+            ("filter{free_form_fields.rig}", "B"),
+        ]
+        assert "filter{extra_fields.nTrials.gt}=100" in unquote(url)
+
+    def test_extra_field_definitions_can_be_sideloaded(self):
+        self._mock_get()
+        self.client.load("session", id="00000000-0000-0000-0000-000000000001", include=["extra_field_ids"])
+        assert self.client._session.get.call_args[1]["params"] == {"include[]": ["extra_field_ids.*"]}
 
     @pytest.mark.parametrize("model", ["dataacquisitionprocedure", "admingroup"])
     def test_resources_the_server_removed_are_unknown(self, model):
@@ -383,6 +432,22 @@ class TestSave:
     def test_save_invalid_model_raises(self):
         with pytest.raises(ValueError):
             self.client.save("ghost")
+
+    def test_extra_fields_are_sent_as_given(self):
+        # The server merges extra_fields (null removes a value) and replaces free_form_fields.
+        uid = "00000000-0000-0000-0000-000000000002"
+        self.client._session.patch = MagicMock(return_value=mock_response(200))
+        data = {"extra_fields": {"nTrials": 120, "criterionReached": None}, "free_form_fields": {"rig": "B"}}
+        self.client.save("session", id=uid, data=data)
+        assert self.client._session.patch.call_args[1]["json"] == data
+        body = requests.Request("PATCH", "https://example.org/", json=data).prepare().body
+        assert json.loads(body)["extra_fields"] == {"nTrials": 120, "criterionReached": None}
+
+    def test_create_extrafield_posts_to_stem(self):
+        self.client._session.post = MagicMock(return_value=mock_response(201))
+        self.client.save("extrafield", data={"key": "nTrials", "label": "Number of trials"})
+        assert self.client._session.post.call_args[0][0] == (
+            "https://www.brainstem.org/api/private/stem/extrafield/")
 
 
 # ---------------------------------------------------------------------------
@@ -1217,6 +1282,18 @@ class TestNewConvenienceLoaders:
     def test_load_publication_url(self):
         self.client.load_publication()
         assert "/dissemination/publication/" in self._get_url()
+        assert self._get_params() == {}
+
+    @pytest.mark.parametrize("kwarg", ["title", "name"])
+    def test_load_publication_filters_by_title(self, kwarg):
+        # A publication has no name field: the server answers 400 for filter{name.icontains}.
+        self.client.load_publication(**{kwarg: "ripple"})
+        assert self._get_params() == {"filter{title.icontains}": "ripple"}
+
+    def test_load_publication_refuses_title_and_name_together(self):
+        with pytest.raises(TypeError, match="either title or name"):
+            self.client.load_publication(title="a", name="b")
+        self.client._session.get.assert_not_called()
 
     def test_load_laboratory_name_filter(self):
         self.client.load_laboratory(name="Petersen")
@@ -1270,6 +1347,19 @@ class TestCLICommands:
         )
         _, kwargs = client.load.call_args
         assert kwargs["filters"] == {"name.icontains": "rat"}
+
+    def test_cli_load_extra_field_filter_and_model(self, capsys):
+        client = MagicMock()
+        client.load.return_value = mock_response(200, {})
+        self._run_cli(
+            ["brainstem", "--token", TOKEN, "load", "session",
+             "--filters", "extra_fields.nTrials.gt=100", "free_form_fields.rig=B"],
+            client,
+        )
+        assert client.load.call_args[1]["filters"] == {
+            "extra_fields.nTrials.gt": "100", "free_form_fields.rig": "B"}
+        self._run_cli(["brainstem", "--token", TOKEN, "load", "extrafield"], client)
+        assert client.load.call_args[0][0] == "extrafield"
 
     def test_cli_save_post(self, capsys):
         resp = mock_response(201, {"session": {"id": "abc"}})

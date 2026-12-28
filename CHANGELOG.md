@@ -3,7 +3,8 @@
 ## 2.3.0 (unreleased)
 
 Batch imports require a server with account-aware resumption (agent reference format 1.6).
-Other methods still support the same servers as 2.2.0.
+The `extrafield` model and the extra field filters require a server with defined extra fields (export
+format 3.0). Other methods still support the same servers as 2.2.0.
 
 ### Added
 - `import_lookup()`, `import_validate()` and `import_rows()` support table imports.
@@ -16,14 +17,35 @@ Other methods still support the same servers as 2.2.0.
 - `client.set_visibility(model, id=..., is_public=...)` makes a project or lab resource public or private.
   It needs a BrainSTEM server with token access levels (Read only, Read and write, Full access). There it is
   the only way for a token to publish: the server refuses `is_public: True` in `save()` for a private record.
+- The model `extrafield` (`/api/{portal}/stem/extrafield/`, response keys `extrafield` / `extrafields`): the
+  definitions of a project's extra fields. `client.load("extrafield")` and `brainstem load extrafield` raised
+  "Unknown model" before. With it the client addresses every resource the server lists in
+  `reference/data/api_surface.json`.
+- `load_publication(title=...)` filters publications by title.
 
 ### Changed
+- Documentation and docstrings describe extra fields as the server now returns them. `extra_fields` holds the
+  values of the defined extra fields as `{name: value}` and is merged on `save()` (`None` removes a value);
+  `extra_field_units` and `extra_field_ids` are read-only; `free_form_fields` holds keys and values without a
+  definition and is replaced as a whole. Lists filter on them with
+  `filters={"extra_fields.<name>.<operator>": ...}` and `filters={"free_form_fields.<key>": ...}`; `load()`
+  always sent such keys unchanged, and tests now cover it. Scripts that wrote free keys to `extra_fields`
+  write them to `free_form_fields` now.
+- Documentation describes exports as format 3.0, which www.brainstem.org writes: `stem.extrafield` records,
+  one `...fieldvalue` record per value, and `extra_content_json` renamed `free_form_fields`. The client
+  returns an export as the server sent it and does not depend on the format version, so it reads 2.x and 3.x
+  files alike; code that reads the records should check `export_info["format_version"]`.
 - Documentation and docstrings describe the token access levels. Read and write works as a contributor: it
   creates records, and changes and deletes what a project or lab resource contains. Full access works with
   the account's own role and is needed to change or delete a project, lab resource or laboratory itself, to
   make it public or private, to change its `users`/`groups`, and for groups, invitations, join requests and
   leaving. A call beyond the token's level returns 403 with the server's message. The login prints a
   reminder to choose the access level on the approval page, where Read and write is preselected.
+
+### Fixed
+- `load_publication(name=...)` sent `filter{name.icontains}`, which the server refuses with 400 because a
+  publication has a `title` and no `name`. `name` is now sent as a title filter, like the new `title`.
+- The tutorial notebook read the anonymous project list under `project`; the response key is `projects`.
 
 ## 2.2.0 (2026-12-09)
 
