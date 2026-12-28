@@ -30,6 +30,27 @@ For headless environments (no browser available):
 client = BrainstemClient(headless=True)  # prints a URL + code to enter manually
 ```
 
+### Access levels
+
+Every token has an access level, chosen on the approval page of the login (or on the
+[token page](https://www.brainstem.org/private/users/tokens/) when you create a token yourself):
+
+| Level | The token works as | It may |
+|---|---|---|
+| Read only | a member | read the records you have access to |
+| Read and write (preselected) | a contributor | also create records, and change and delete what a project or lab resource contains (sessions, subjects, procedures, logs and their entries, equipment, stock) |
+| Full access | you, with your own role (manager or owner where you are one) | also change or delete a project, lab resource (setup, inventory, protocol, license, data storage, behavioral assay) or laboratory itself, make it public or private, and change who has access (its `users` and `groups` fields) |
+
+The level is a ceiling on your role, never more than it: a Full access token on a project where you are a
+contributor still works as a contributor.
+
+- Groups, invitations, join requests and leaving a project or lab resource also need Full access.
+- A Read and write token can create a project or lab resource but not change it afterwards, so send every
+  field in the create.
+- A call beyond the token's level returns `403` with a message saying what it lacks; log in again
+  (`brainstem logout`, then `brainstem login`) and choose a higher level.
+- Tokens created before access levels existed keep full access.
+
 To read public data without logging in (no token is sent; only `portal='public'` works):
 ```python
 client = BrainstemClient(anonymous=True)
@@ -127,8 +148,14 @@ session = client.load('session', id='<session-uuid>').json()['session']
 client.save('session', id='<session-uuid>',
             data={'projects': session['projects'] + ['<project-uuid>']})
 
-# Delete a record
+# Delete a record (users with access can restore it from the deleted items in
+# the web app). Deleting a project or lab resource itself needs full access.
 client.delete('session', id='<session-uuid>')
+
+# Make a project or lab resource public or private (needs a token with full
+# access). This is the only way to publish: is_public=True in save() is refused
+# for a private record.
+client.set_visibility('project', id='<project-uuid>', is_public=True)
 ```
 
 ### Specimens, interfaces and materials
@@ -373,6 +400,10 @@ brainstem save session --id <uuid> --data '{"description":"updated"}'
 ### Deleting records
 ```bash
 brainstem delete session --id <uuid>
+
+# Deleting a project or lab resource itself needs a token with full access;
+# choose it on the approval page of `brainstem login`
+brainstem delete project --id <uuid>
 ```
 
 All subcommands accept `--token`, `--headless`, and `--url` to override defaults (`--token` and `--url` default to `$BRAINSTEM_API_TOKEN` and `$BRAINSTEM_API_URL`). `brainstem login` never prints the token; it reports where it is cached.

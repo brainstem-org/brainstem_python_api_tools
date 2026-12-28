@@ -13,6 +13,17 @@ Other methods still support the same servers as 2.2.0.
 - `brainstem import lookup | validate | run` provides the same workflow for CSV or JSON Lines.
   Use `brainstem reference batch-import.md` and its model pages for public field discovery.
 - The client now depends on `filelock` to prevent simultaneous writers using the same state file.
+- `client.set_visibility(model, id=..., is_public=...)` makes a project or lab resource public or private.
+  It needs a BrainSTEM server with token access levels (Read only, Read and write, Full access). There it is
+  the only way for a token to publish: the server refuses `is_public: True` in `save()` for a private record.
+
+### Changed
+- Documentation and docstrings describe the token access levels. Read and write works as a contributor: it
+  creates records, and changes and deletes what a project or lab resource contains. Full access works with
+  the account's own role and is needed to change or delete a project, lab resource or laboratory itself, to
+  make it public or private, to change its `users`/`groups`, and for groups, invitations, join requests and
+  leaving. A call beyond the token's level returns 403 with the server's message. The login prints a
+  reminder to choose the access level on the approval page, where Read and write is preselected.
 
 ## 2.2.0 (2026-12-09)
 

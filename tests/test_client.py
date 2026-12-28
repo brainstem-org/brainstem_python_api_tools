@@ -411,6 +411,38 @@ class TestDelete:
 
 
 # ---------------------------------------------------------------------------
+# set_visibility()
+# ---------------------------------------------------------------------------
+
+class TestSetVisibility:
+    def setup_method(self):
+        self.client = make_client()
+
+    def test_set_visibility_posts_only_is_public_to_the_action(self):
+        uid = "00000000-0000-0000-0000-000000000004"
+        for model, app, value in (("project", "stem", True), ("datastorage", "personal_attributes", False)):
+            self.client._session.post = MagicMock(return_value=mock_response(200))
+            self.client.set_visibility(model, id=uid, is_public=value)
+            args, kwargs = self.client._session.post.call_args
+            assert args[0].endswith(f"private/{app}/{model}/{uid}/set_visibility/")
+            assert kwargs["json"] == {"is_public": value}
+            assert kwargs["timeout"] == self.client.DEFAULT_TIMEOUT
+
+    def test_set_visibility_requires_id_and_a_boolean(self):
+        with pytest.raises(ValueError, match="'id' is required"):
+            self.client.set_visibility("project", is_public=True)
+        for value in (None, "true", 1):
+            with pytest.raises(ValueError, match="True or False"):
+                self.client.set_visibility("project", id="some-uuid", is_public=value)
+
+    def test_set_visibility_returns_the_servers_refusal(self):
+        refusal = mock_response(403, {"detail": "This token may not make a record public"})
+        self.client._session.post = MagicMock(return_value=refusal)
+        resp = self.client.set_visibility("project", id="some-uuid", is_public=True)
+        assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
 # Device auth flow
 # ---------------------------------------------------------------------------
 

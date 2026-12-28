@@ -296,6 +296,8 @@ class BrainstemClient:
         else:
             webbrowser.open(data["verification_uri_complete"])
             print("Waiting for browser approval...")
+        print("Choose the access level on the approval page. 'Read and write' is preselected; changing or "
+              "deleting a project or lab resource itself, publishing and changing members need 'Full access'.")
 
         # Step 3 — poll until resolved (timeout after max_wait seconds)
         deadline = time.monotonic() + max_wait
@@ -499,6 +501,16 @@ class BrainstemClient:
         When *id* is provided the record is **updated** (PATCH).
         When *id* is omitted a **new record** is created (POST).
 
+        A token with read and write access creates records, and changes what
+        a project or lab resource contains (sessions, subjects, procedures,
+        logs and their entries, equipment, stock). Changing a project, lab
+        resource (setup, inventory, protocol, license, data storage,
+        behavioral assay) or laboratory itself needs **full access**, its
+        ``users`` and ``groups`` fields included, and so do groups,
+        invitations and join requests. Creating a project or lab resource is
+        an ordinary write, so send every field in the create. To make a
+        record public use ``set_visibility()``.
+
         .. warning::
            Sending a list field (``projects``, ``subjects``, ``behaviors``, ...)
            replaces the whole list. A list read with ``include`` (including the
@@ -533,6 +545,14 @@ class BrainstemClient:
                id: str = None) -> Response:
         """Delete a record by ID.
 
+        A token with read and write access deletes what a project or lab
+        resource contains (sessions, subjects, procedures, logs, equipment,
+        stock, link rows). Deleting a project, lab resource or laboratory
+        itself needs a token with **full access** (chosen when the token is
+        created or the login is approved); with less the server answers 403
+        and says so. Users with access can restore a deleted record from the
+        deleted items in the BrainSTEM web app.
+
         Parameters
         ----------
         model   : Model name string or ``ModelType`` member, e.g. ``'session'``.
@@ -546,6 +566,38 @@ class BrainstemClient:
         app = _MODEL_TO_APP[model]
         url = self._build_url(portal, app, model, id)
         return self._session.delete(url, timeout=self.DEFAULT_TIMEOUT)
+
+    def set_visibility(self,
+                       model,
+                       id: str = None,
+                       is_public: bool = None,
+                       portal="private") -> Response:
+        """Make a record public or private.
+
+        This is the one way to make a record public with a token: the server
+        refuses ``is_public: True`` in ``save()`` for a private record, so that
+        no payload publishes by carrying the field along. Both directions need
+        a token with **full access**, and the account must own the record.
+
+        Parameters
+        ----------
+        model     : ``'project'``, ``'setup'``, ``'inventory'``,
+                    ``'behavioralassay'``, ``'datastorage'``, ``'license'`` or
+                    ``'protocol'`` (or the ``ModelType`` member).
+        id        : UUID of the record (required).
+        is_public : ``True`` to make it public (readable by anyone, together
+                    with what it contains), ``False`` to make it private.
+        portal    : ``'private'`` (default).
+        """
+        if id is None:
+            raise ValueError("'id' is required to change a record's visibility.")
+        if not isinstance(is_public, bool):
+            raise ValueError("'is_public' must be True or False.")
+        model = _resolve_model(model)
+        portal = _resolve_portal(portal)
+        app = _MODEL_TO_APP[model]
+        url = self._build_url(portal, app, model, id, "set_visibility/")
+        return self._session.post(url, json={"is_public": is_public}, timeout=self.DEFAULT_TIMEOUT)
 
     # ------------------------------------------------------------------
     # Export

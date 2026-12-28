@@ -124,10 +124,23 @@ output3 = client.save("session", data=session).json()
 
 # Deleting a session
 
-## Pass the model name and the UUID of the record to remove.
+## Pass the model name and the UUID of the record to remove. A token with read
+## and write access deletes sessions, subjects and the other records a project
+## contains; deleting a project or lab resource itself needs full access (chosen
+## on the approval page of the login). Users with access can restore a deleted
+## record from the deleted items in the web app.
 response = client.delete("session", id="<YOUR_SESSION_UUID>")
 if response.status_code == 204:
     print("Session deleted")
+else:
+    print(f"Delete failed: {response.status_code} {response.text}")
+
+
+# Making a project public or private
+
+## Publishing needs a token with full access and has its own call:
+## is_public=True in save() is refused for a private record.
+# response = client.set_visibility("project", id="<YOUR_PROJECT_UUID>", is_public=True)
 
 
 # Load public projects
