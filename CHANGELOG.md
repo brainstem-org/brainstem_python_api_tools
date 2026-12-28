@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.3.0 (unreleased)
+## 2.3.0 (2026-12-28)
 
 Batch imports require a server with account-aware resumption (agent reference format 1.6).
 The `extrafield` model and the extra field filters require a server with defined extra fields (export
@@ -48,6 +48,8 @@ format 3.0). Other methods still support the same servers as 2.2.0.
 - The tutorial notebook read the anonymous project list under `project`; the response key is `projects`.
 
 ## 2.2.0 (2026-12-09)
+
+Not published on its own: these changes reached PyPI with 2.3.0.
 
 ### Changed
 - Python 3.10 or newer is required (was 3.8). Python 3.8 and 3.9 are past their end of life and are no longer
